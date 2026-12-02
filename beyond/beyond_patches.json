@@ -1,0 +1,255 @@
+{
+ "format": 2,
+ "files": {
+  "code_021.c": {
+   "pristine": "75e9b10e31de59dfee0d72d720890da69d3f67947a59c34cff19f9ad4d5aea97",
+   "result": "2abb62a2d296ec3960e9fc56f83aca7b6b32cef13acb23951487a7554142e699",
+   "hunks": [
+    [
+     22059,
+     22059,
+     [
+      " c->rt->svc(c,0xFF85);"
+     ]
+    ]
+   ]
+  },
+  "code_022.c": {
+   "pristine": "c1852d9c80299467f99e09f4cdaf8f3e5627b5e8934d93393eed9162a5d9b1d9",
+   "result": "3b9b82e658671422d92091d9d86dd43a85cd607939d551c1de0050deaedf2dd1",
+   "hunks": [
+    [
+     16715,
+     16715,
+     [
+      " c->rt->svc(c,0xFF87);"
+     ]
+    ],
+    [
+     16926,
+     16926,
+     [
+      " c->rt->svc(c,0xFF86);"
+     ]
+    ]
+   ]
+  },
+  "code_029.c": {
+   "pristine": "ebe09474b0480753267e908724cf0128eaa95025186226ecd433b2a6c71c28b9",
+   "result": "f9285a5cb090b012e412b6db6fdee244281a6a39910c21a3eada7a8ec323bb05",
+   "hunks": [
+    [
+     27394,
+     27394,
+     [
+      " if(UNLIKELY(RD32(c->x[1])==0x1A035166u && (i32)(u32)c->x[9]>0)) c->rt->svc(c,0xFFE0);"
+     ]
+    ]
+   ]
+  },
+  "code_030.c": {
+   "pristine": "1f8ff97d6df5dc43822ca2a590da24d728397f24bcdc675094d67c65f9f7dacb",
+   "result": "a9815c4072f8da66ab3e9827990f603f5bcb6e8892fb27d46189daa556967498",
+   "hunks": [
+    [
+     22899,
+     22899,
+     [
+      " c->rt->svc(c,0xFF8B);"
+     ]
+    ]
+   ]
+  },
+  "code_044.c": {
+   "pristine": "c624f71bf666aab31699ba2abdbd8afb84671e3777eca05ac50697a44768e0dc",
+   "result": "71b7e673d523741933f5ee865a9cf8bb683012295c07adc9b7a784c6c0fc7ce9",
+   "hunks": [
+    [
+     27928,
+     27928,
+     [
+      " c->rt->svc(c,0xFF86);"
+     ]
+    ]
+   ]
+  },
+  "code_050.c": {
+   "pristine": "b1a80647f2b99de22107f2df3bf349c5cf2b338472dcb2a4b4786c79d616e68b",
+   "result": "f646df6b8d9a592ff1a20517b96daef769569ebd07a731d340e3aa0495293a25",
+   "hunks": [
+    [
+     9131,
+     9131,
+     [
+      " c->rt->svc(c,0xFF80);"
+     ]
+    ],
+    [
+     9137,
+     9137,
+     [
+      " c->rt->svc(c,0xFF81);"
+     ]
+    ],
+    [
+     9147,
+     9147,
+     [
+      " c->rt->svc(c,0xFF82);"
+     ]
+    ],
+    [
+     9185,
+     9185,
+     [
+      " c->rt->svc(c,0xFF84);"
+     ]
+    ]
+   ]
+  },
+  "code_055.c": {
+   "pristine": "8c7589690c887b0c1ed5dc2c0a408e3dfaa247d7f643d6b7d115fb1c8000c8b9",
+   "result": "ea0fe581c2093c2fdc9a659c555eda2b8f76123d35b2a0f48b8cecfb70cd8f9b",
+   "hunks": [
+    [
+     39691,
+     39691,
+     [
+      " if((u32)c->x[27]==0xF19B0CAFu) c->x[23]=1;   /* Hard Mode always unlocked: the front end reads its unlock flag as set */"
+     ]
+    ]
+   ]
+  },
+  "code_059.c": {
+   "pristine": "8a61a213141c675d568696a649da49baf904f4e87b8fff7f59f4a4ec43c74c2a",
+   "result": "7cbb8d568bb85749a094c7f9bb7f2ac45d531488183396c509161e020022d1d3",
+   "hunks": [
+    [
+     33274,
+     33274,
+     [
+      " c->rt->svc(c,0xFF87);"
+     ]
+    ]
+   ]
+  },
+  "code_086.c": {
+   "pristine": "12f222c042c81e0d9309f4a07ad26c2e266920190a4ce871da04d97336952095",
+   "result": "350d110396718ed4e8c04bbd68dec1c5e7e8ac6518ce4418bddd26c341deb44b",
+   "hunks": [
+    [
+     44138,
+     44138,
+     [
+      " c->rt->svc(c,0xFF83);"
+     ]
+    ]
+   ]
+  },
+  "code_106.c": {
+   "pristine": "4b3b7fdc6633565542b1b7cb5ed291fb7de7a0d2a001eb406e525fa8e4aed0a3",
+   "result": "e354e1b437153dc7861c797856d4bec5e9c904f0c6b34c409169e681e8545a35",
+   "hunks": [
+    [
+     2250,
+     2250,
+     [
+      " c->rt->svc(c,0xFF8A);"
+     ]
+    ]
+   ]
+  },
+  "code_110.c": {
+   "pristine": "7486d89f7cbf34913e8453a5bc92110b9025ffe607ceb734efa0224b0c480ab2",
+   "result": "04fdd70d44258b8b713880be68dc151fce3a049512f506a25d26cef3d2362444",
+   "hunks": [
+    [
+     8699,
+     8699,
+     [
+      " c->rt->svc(c,0xFF8C);"
+     ]
+    ]
+   ]
+  },
+  "code_129.c": {
+   "pristine": "c88e94af2b827dc310b9fba337d1eca94f57d41c5f498983a23779eef2262acb",
+   "result": "7cc41735a9bf19ae4cfb5be171485802faa8cde9c50be8278d3feeccd4d4183b",
+   "hunks": [
+    [
+     21894,
+     21894,
+     [
+      " c->rt->svc(c,0xFF89);"
+     ]
+    ]
+   ]
+  },
+  "code_137.c": {
+   "pristine": "108d10d1fd0254ee4143624cd27de6157bb2127bf273c8fae5bfec27f7d62bc0",
+   "result": "a80847d37678f5d68ad67eae5079ef65def35b600f7b1d212cd9f757c3d7a67b",
+   "hunks": [
+    [
+     36833,
+     36833,
+     [
+      " c->rt->svc(c,0xFF88);"
+     ]
+    ]
+   ]
+  },
+  "code_147.c": {
+   "pristine": "0ec383c6a488451c483c973568ca885ff2e85388dbca3d478e08f746bbb13567",
+   "result": "bf104a1437bfb1c66e97ae1abdfe4c2c28853c03201f91ee4e56d54563f03405",
+   "hunks": [
+    [
+     43739,
+     43739,
+     [
+      " c->rt->svc(c,0xFF8D);"
+     ]
+    ],
+    [
+     43745,
+     43745,
+     [
+      " c->rt->svc(c,0xFF90);"
+     ]
+    ],
+    [
+     43746,
+     43746,
+     [
+      " c->rt->svc(c,0xFF8F);"
+     ]
+    ]
+   ]
+  },
+  "code_148.c": {
+   "pristine": "5e9fe9423a76a5adfa9be7669acd35a2215308db0188c693f86912b6889210e7",
+   "result": "3039f3c0a2568e53decc6370211ef67794c0200168d666dbb4081b98faa02b93",
+   "hunks": [
+    [
+     2087,
+     2087,
+     [
+      " c->rt->svc(c,0xFF8F);"
+     ]
+    ]
+   ]
+  },
+  "code_158.c": {
+   "pristine": "ac1526f5201709f254f70c8099b95ebc876e1225c4ac75b80917c4cae8ec9a8f",
+   "result": "42d55ba2f81e88daf130d77f616c03ff4a80003a6dae86c948ec5318ce1605fb",
+   "hunks": [
+    [
+     11544,
+     11544,
+     [
+      " c->rt->svc(c,0xFF8E);"
+     ]
+    ]
+   ]
+  }
+ }
+}

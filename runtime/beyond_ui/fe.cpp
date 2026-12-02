@@ -19,6 +19,7 @@
 #include <dlfcn.h>
 #include <time.h>
 #include <unistd.h>
+#include <csignal>
 #endif
 #include <cstdio>
 #include <cmath>
@@ -77,6 +78,16 @@ static void go(Page p) { if (p != g_page) { g_page = p; g_page_changed = true; }
 static std::string get(const char* k) { const Opt* o = find_option(k); return g_ini.get(k, o ? o->def : ""); }
 static void set(const char* k, const std::string& v) { const Opt* o = find_option(k); g_ini.set(o ? o->section : "Launcher", k, v); g_ini_dirty = true; }
 static bool getb(const char* k) { return get(k) == "1"; }
+
+// ---------------------------------------------------------------- launcher theme
+static std::string g_theme_key, g_theme_note;   // the theme in use; why it fell back, when it did
+static std::string theme_path() { return join(P.exedir, "theme.ini"); }
+static void theme_sync(bool force = false) {
+    g_reduce_motion = getb("reduce_motion");
+    std::string k = get("theme");
+    if (!force && k == g_theme_key) return;
+    g_theme_key = k; theme_apply(k, theme_path(), &g_theme_note);
+}
 
 static bool draw_opt(const char* key, const char* tag = nullptr) {
     const Opt* o = find_option(key); if (!o) return false;
@@ -177,33 +188,57 @@ static void controller_status_card() {
 
 // ---------------------------------------------------------------- settings picked for this PC (Play screen AUTO-SET, Advanced,
 // and once after first-time setup when nothing was brought over from an older installation)
-struct Rec { float res = 1; std::string fps, af, asp, sharp, renderer, summary, note; };
+struct Rec { float res = 1; bool docked = true, dyn = false, aa = false; std::string fps, af, asp, sharp, renderer, summary, note, profile, dyn_min, upscaler; };
+// 0 low (integrated graphics, the Steam Deck), 1 medium, 2 high, 3 ultra. The graphics card sets the level; too little video
+// memory, main memory or CPU pulls it down, because those make the game stutter whatever the card can do
+static int hw_level() {
+    int l = g_hw.tier == "high" ? 2 : g_hw.tier == "mid" ? 1 : 0;
+    std::string u = g_hw.gpu; for (auto& c : u) c = (char)toupper((unsigned char)c);
+    bool top = false; for (const char* n : {"RTX 4080", "RTX 4090", "RTX 5070 TI", "RTX 5080", "RTX 5090", "RX 7900", "RX 9070", "RX 9080"}) top = top || u.find(n) != std::string::npos;
+    if (l == 2 && top && g_hw.cores >= 12 && g_hw.vram_mb >= 12000 && g_hw.ram_gb >= 16) l = 3;
+    if (g_hw.vram_mb && g_hw.vram_mb < 3500) l = 0; else if (g_hw.vram_mb && g_hw.vram_mb < 7500) l = std::min(l, 1);
+    if (l > 1 && g_hw.cores < 6) l--;   // a weak CPU or little memory: never down to Low, drawing fewer pixels would not help them
+    if (l > 1 && g_hw.ram_gb && g_hw.ram_gb < 12) l--;
+    return l;
+}
+// which PC the settings were picked for: not the screen, a laptop or a Deck on a dock is still the same PC
+static std::string hw_id() { return fmt("%s|%d|%d", g_hw.gpu.c_str(), g_hw.cores, g_hw.ram_gb); }
 static Rec recommend() {
     if (!g_hw_done) { g_hw = detect_hardware(); g_hw_done = true; }
     Rec r; float ratio = (float)g_hw.w / std::max(1, g_hw.h);
     r.asp = ratio >= 2.2f ? "21:9" : fabsf(ratio - 1.6f) < 0.02f ? "16:10" : "16:9";
-    float base = game_base_h(true, r.asp.c_str()), native = roundf(g_hw.h / base * 20) / 20;
-    r.res = 1.0f;   // the game's own resolution: above it costs GPU-thread time in busy areas (measured: 50 fps at 2x vs 60 at 1x)
+    int lv = hw_level(); r.profile = lv == 3 ? "Ultra" : lv == 2 ? "High" : lv == 1 ? "Medium" : "Low";
+    r.docked = lv > 0;   // the console's handheld mode draws fewer pixels: what low-power graphics need
+    r.dyn = lv < 2; r.dyn_min = lv == 0 ? "0.6" : "0.75"; r.aa = lv > 0;
+    float base = game_base_h(r.docked, r.asp.c_str()), native = roundf(g_hw.h / base * 20) / 20;
+    // the game's own resolution: above it costs GPU-thread time in busy areas (measured: 50 fps at 2x vs 60 at 1x).
+    // Ultra 1.5x: RX 9070 XT, Ice Belt lake fight replay, 60 FPS held with the same pacing as 1x (2026-11-08)
+    r.res = lv == 3 ? 1.5f : 1.0f; if (lv == 3) r.aa = false;
+    // the frame rate is safe to raise here: logic_rate.py keeps game time on the frame time, so a high cap no longer
+    // runs the game fast (the base project pins 60 for that reason)
     r.fps = g_hw.hz >= 230 && g_hw.tier == "high" && g_hw.cores >= 8 ? "240" : g_hw.hz >= 140 && g_hw.tier != "low" ? "144" : g_hw.hz >= 115 && g_hw.tier != "low" ? "120" : "1";
-    r.af = g_hw.tier != "low" ? "16" : "4";
+    r.af = lv >= 2 ? "16" : lv == 1 ? "8" : "4";
     r.sharp = base * r.res < g_hw.h - 1 ? "25" : "0";   // the picture is stretched to the screen: a light sharpen
+    r.upscaler = r.sharp != "0" ? "fsr" : "bilinear";
     // renderer: above 60 FPS on a discrete NVIDIA / AMD card native Vulkan is clearly smoother (2026-10-23, RTX 5070, 240 cap:
     // seconds under 200 FPS 2 vs 33-35 with OpenGL, whose driver-call thread is the limit in heavy rooms). At 60 both hold 60, and
     // OpenGL is the most tested; integrated graphics stay on OpenGL (native Vulkan untested there). It falls back to OpenGL by itself.
     // 2026-10-23 owner: OpenGL stays the pick for now (native Vulkan is still experimental). When it becomes the default:
     //   r.renderer = !g_hw.integrated && (NVIDIA or AMD/Radeon in g_hw.gpu) && r.fps != "1" ? "vulkan_native" : "opengl";
     r.renderer = "opengl";
-    r.summary = fmt("Resolution %s, %s, picture %s, anisotropic filtering %s\xC3\x97%s, %s, fullscreen.",
-                    res_text(r.res, true, r.asp.c_str()).c_str(), r.fps == "1" ? "60 FPS" : (r.fps + " FPS").c_str(), r.asp.c_str(), r.af.c_str(),
-                    r.sharp != "0" ? ", light sharpening" : "", r.renderer == "vulkan_native" ? "Native Vulkan (smoothest at high frame rates)" : "OpenGL");
+    r.summary = fmt("%s profile: %s mode, resolution %s%s, %s, picture %s, anisotropic filtering %s\xC3\x97%s%s, %s, fullscreen.", r.profile.c_str(), r.docked ? "docked" : "handheld",
+                    res_text(r.res, r.docked, r.asp.c_str()).c_str(), r.dyn ? fmt(" (lowered down to %s\xC3\x97 in heavy scenes)", r.dyn_min.c_str()).c_str() : "", r.fps == "1" ? "60 FPS" : (r.fps + " FPS").c_str(), r.asp.c_str(), r.af.c_str(),
+                    r.sharp != "0" ? ", FSR with light sharpening" : "", r.aa ? ", anti-aliasing" : "", r.renderer == "vulkan_native" ? "Native Vulkan (smoothest at high frame rates)" : "OpenGL");
     if (g_hw.ram_gb && g_hw.ram_gb < 8) r.note = fmt("This PC has %d GB of memory; the game needs about 4 GB, so 8 GB is recommended. Close other programs before playing.", g_hw.ram_gb);
-#ifndef SWR_RELEASE   // the public release has no DLSS
+#ifdef _WIN32   // native Vulkan is Windows only
     else if (g_hw.rtx) r.note = "Optional: Graphics > Native Vulkan + NVIDIA DLAA gives the cleanest edges on RTX cards (experimental renderer).";
 #endif
     return r;
 }
 static void apply_rec(const Rec& r) {
-    set("docked", "1"); set("fullscreen", "1"); set("resolution", fmt("%g", r.res)); set("fps_limit", r.fps); set("renderer", r.renderer);
+    set("docked", r.docked ? "1" : "0"); set("fullscreen", "1"); set("resolution", fmt("%g", r.res)); set("fps_limit", r.fps); set("renderer", r.renderer);
+    set("dynamic_resolution", r.dyn ? "1" : "0"); if (r.dyn) set("dynamic_resolution_min", r.dyn_min);
+    set("antialiasing", r.aa ? "1" : "0"); set("upscaler", r.upscaler); set("auto_hw", hw_id());
     set("anisotropy", r.af); set("sharpening", r.sharp); set("sleep_waits", "1"); set("texture_threads", "0"); set("prebuild_shaders", "1");
     set("auto_set", "1");
 }
@@ -214,6 +249,11 @@ static std::string hw_line() {
 }
 
 // ---------------------------------------------------------------- setup screens
+#ifdef _WIN32
+#define KEYS_DIR "%USERPROFILE%\\.switch"
+#else
+#define KEYS_DIR "~/.switch"
+#endif
 static std::string g_base, g_update;
 static void setup_screen(ImVec2 a, ImVec2 b) {
     ImGui::SetNextWindowPos(a); ImGui::SetNextWindowSize({b.x - a.x, b.y - a.y});
@@ -227,6 +267,15 @@ static void setup_screen(ImVec2 a, ImVec2 b) {
         page_title("FIRST-TIME SETUP", "This turns your own copy of Metroid Prime 4 Beyond (Switch build RS15) into a native PC game. "
                    "Nothing from Nintendo is included: you provide the game files, and they are compiled on this PC with the bundled GCC. "
                    "It takes a few minutes and needs about 30 GB of free space here.");
+        {   // what "here" has free, checked every few seconds (the player may be clearing space)
+            static double free_gb = -1, checked = -10; double now = ImGui::GetTime();
+            if (now - checked > 5) { free_gb = disk_free_gb(P.exedir); checked = now; }
+            if (free_gb >= 0) {
+                bool low = free_gb < 32;
+                row_text("Free space on this drive", fmt("%.0f GB   (setup needs about 30 GB)", free_gb).c_str(), low ? C_WARN : C_OK);
+                if (low) help_text("Not enough room yet: free some space on this drive, or move the game folder to a bigger drive, before you start.");
+            }
+        }
         section("YOUR GAME FILES");
         // each one a .xci / .nsp file (unpacked with your prod.keys by setup) or an extracted folder
         auto shown = [](const std::string& v, bool file, const char* none) { if (v.empty() || file_exists(v) != file) return std::string(none);
@@ -241,7 +290,7 @@ static void setup_screen(ImVec2 a, ImVec2 b) {
         if (row_button("##base", "...or an extracted game folder (exefs and romfs)", shown(g_base, false, "CHOOSE").c_str())) {
             std::string p = pick_folder(g_hwnd, "Choose your extracted Metroid Prime 4 Beyond folder"); if (!p.empty()) { g_base = p; set("setup_base", p); } }
         help_text("Dump the game from your own Switch: the cartridge as .xci or the eShop version as .nsp (DBI, nxdumptool). Files are decrypted with the keys "
-                  "of your own Switch (prod.keys from Lockpick_RCM, in ~/.switch or where Ryujinx or yuzu keep them). Or extract the game with its update "
+                  "of your own Switch (prod.keys from Lockpick_RCM, in " KEYS_DIR " or where Ryujinx or yuzu keep them). Or extract the game with its update "
                   "applied and choose the folder: it can hold exefs and romfs folders, or the files directly (main, main.npdm, Worlds, UI, Kernel.pak ...).");
         if (row_button("##updf", "Update file (.nsp)", shown(g_update, true, "OPTIONAL").c_str())) {
             std::string p = pick_file(g_hwnd, "Choose the update file (.nsp)", L"Switch update", spec); g_update = p; set("setup_update", p); }
@@ -399,7 +448,7 @@ static void page_play() {
     // three tiles
     float w = ImGui::GetContentRegionAvail().x, tw = (w - S(24)) / 3, th = S(108);
     std::string rn = get("renderer"); const char* rl = rn == "vulkan" ? "Vulkan output" : rn == "vulkan_native" ? "Native Vulkan" : "OpenGL";
-    std::string rr = rl; if (rn != "vulkan" && getb("dlss")) rr += " + DLAA";
+    std::string rr = rl; if (rn != "vulkan" && getb("dlss") && file_exists(join(P.exedir, "nvngx_dlss.dll"))) rr += " + DLAA";
     float rs = (float)atof(get("resolution").c_str()); if (rs <= 0) rs = 1;
     std::string fl = get("fps_limit"); std::string ft = fl == "0" ? "Unlimited" : (fl == "1" || fl.empty()) ? "60 FPS" : fl + " FPS";
     struct T { const char* id; const char* title; std::string value; Page page; } tiles[3] = {
@@ -418,6 +467,10 @@ static void page_play() {
     {
         Rec r = recommend();
         row_text("Detected", hw_line().c_str());
+        // an install used from another PC (a shared home, a copied folder): offer to fit it. Nothing changes unless it is pressed
+        std::string was = g_ini.get("auto_hw", "");
+        if (was.empty() && g_ini.get("auto_set", "") == "1") set("auto_hw", hw_id());   // set up by a version that did not record the PC
+        else if (!was.empty() && was != hw_id() && row_button("##retune", fmt("These settings were picked for different hardware. Fit them to this PC? (%s)", r.profile.c_str()).c_str(), "FIT TO THIS PC", true)) { apply_rec(r); flash("Settings picked for this PC: " + r.summary); }
         if (row_button("##auto", "Not sure what to pick? Choose the best settings for this PC", "AUTO-SET", true)) { apply_rec(r); flash("Settings picked for this PC: " + r.summary); }
         help_text((r.summary + " Anything can still be changed afterwards.").c_str());
         if (!r.note.empty()) help_text(r.note.c_str());
@@ -466,17 +519,59 @@ static void page_display() {
     bool fs = getb("fullscreen");
     if (draw_opt("fullscreen")) backend_fe_fullscreen(getb("fullscreen") ? 1 : 0); (void)fs;
     section("LANGUAGE"); draw_opt("language");
+    section("LAUNCHER LOOK"); draw_opt("theme");
+    if (get("theme") == "custom") {
+        if (row_button("##thedit", "Edit the custom theme", "OPEN")) {
+            if (!file_exists(theme_path())) write_text(theme_path(), theme_template());
+            open_in_notepad(theme_path());
+        }
+        if (row_button("##threload", "Load theme.ini again after saving it", "RELOAD")) { theme_sync(true); flash(g_theme_note.empty() ? "Theme loaded" : g_theme_note); }
+        // white text sits on the accent; the body text on the background
+        float ca = contrast(IM_COL32(255, 255, 255, 255), C_RED), cb = contrast(C_TEXT, C_BG0);
+        row_text("Contrast: text on the accent", fmt("%.1f:1", ca).c_str(), ca >= 4.5f ? C_OK : C_WARN);
+        row_text("Contrast: text on the background", fmt("%.1f:1", cb).c_str(), cb >= 4.5f ? C_OK : C_WARN);
+        if (ca < 4.5f || cb < 4.5f) help_text("Below 4.5:1 text is hard to read: darken the accent or the background, or brighten the text.");
+    }
+    if (!g_theme_note.empty()) help_text(g_theme_note.c_str());
+    draw_opt("reduce_motion");
 }
+
+#ifdef _WIN32
+// a model's files missing from the game folder: the player downloads them here (fe_update.cpp checks size and SHA-256)
+static void pinned_download_rows(bool fsr) {
+    PinnedDownloadState d = fsr ? fsr_download_state() : dlss_download_state(); bool busy = d.stage == PIN_DOWNLOADING;
+    ImGui::BeginDisabled(busy);
+    if (row_button(fsr ? "##fsrdl" : "##dlssdl", fsr ? "Download AMD FSR frame generation" : "Download NVIDIA DLSS", busy ? "DOWNLOADING" : "DOWNLOAD") && !busy) {
+        if (fsr) fsr_download_async(); else dlss_download_async(); }
+    ImGui::EndDisabled();
+    if (fsr) help_text("Downloads AMD's frame generation files (about 35 MB) from AMD's FidelityFX SDK on GitHub (version 2.4.0), under AMD's license. They need the Microsoft Visual C++ 2015-2022 runtime, which most PCs already have.");
+    else help_text("Downloads nvngx_dlss.dll (about 56 MB) from NVIDIA's DLSS repository on GitHub (github.com/NVIDIA/DLSS, version 310.9.16), under NVIDIA's license, for RTX cards.");
+    if (busy) progress_bar(d.pct / 100.0f, {ImGui::GetContentRegionAvail().x, S(40)}, fmt("%s  \xC2\xB7  %.0f%%", fsr ? "AMD FSR frame generation" : "nvngx_dlss.dll", d.pct).c_str());
+    else if (d.stage == PIN_ERROR) { row_text("Download", "Failed", C_WARN); help_text(d.error.c_str()); }
+}
+#endif
 
 static void page_graphics() {
     page_title("GRAPHICS", "Resolution, upscaling, renderer and image quality.");
     section("RESOLUTION"); resolution_rows(false);
     section("UPSCALING"); draw_opt("upscaler"); if (get("upscaler") == "fsr") draw_opt("fsr_sharpness");
     section("RENDERER"); draw_opt("renderer", get("renderer") == "vulkan_native" ? "EXPERIMENTAL" : nullptr);
-#ifndef SWR_RELEASE   // the public release's renderer has no DLSS
-    if (get("renderer") != "vulkan" && file_exists(join(P.exedir, "nvngx_dlss.dll"))) {   // OpenGL and Native Vulkan
-        bool v = getb("dlss"); if (row_bool("##dlss", "NVIDIA DLAA anti-aliasing", &v)) set("dlss", v ? "1" : "0");
-        help_text("RTX cards. Uses nvngx_dlss.dll from the game folder (not part of this release). Applies at the next start.");
+    if (get("renderer") != "vulkan") {   // OpenGL and Native Vulkan
+        if (file_exists(join(P.exedir, "nvngx_dlss.dll"))) {
+            bool v = getb("dlss"); if (row_bool("##dlss", "NVIDIA DLAA anti-aliasing", &v)) set("dlss", v ? "1" : "0");
+            help_text("RTX cards. Uses nvngx_dlss.dll from the game folder (not part of this release). Applies at the next start.");
+        }
+#ifdef _WIN32
+        else pinned_download_rows(false);
+#endif
+    }
+#ifdef _WIN32
+    if (get("renderer") == "vulkan_native") {   // AMD frame generation: native Vulkan only
+        if (file_exists(join(P.exedir, "amd_fidelityfx_loader_vk.dll")) && file_exists(join(P.exedir, "amd_fidelityfx_framegeneration_vk.dll"))) {
+            bool v = getb("fsr_frame_generation"); if (row_bool("##fsr_frame_generation", "AMD FSR frame generation", &v)) set("fsr_frame_generation", v ? "1" : "0");
+            help_text("Native Vulkan. Generates a frame between each pair the game renders, using the game's motion vectors. Adds a little input latency; best above 60 FPS. Applies at the next start.");
+        }
+        else pinned_download_rows(true);
     }
 #endif
     section("QUALITY");
@@ -492,7 +587,10 @@ static void page_gameplay() {
     section("FRAME RATE"); draw_opt("fps_limit"); draw_opt("forced_vsync"); draw_opt("show_fps");
     section("RIDES"); draw_opt("fast_forward"); if (getb("fast_forward")) draw_opt("fast_forward_speed");
     section("CAMERA"); draw_opt("fov");
-    section("CHEATS"); draw_opt("cheats");
+    section("CHEATS"); draw_opt("cheats"); draw_opt("green_energy_10x");
+    section("CHEATS: AMMO"); for (const char* k : {"cheat_missiles", "cheat_super_shot", "cheat_large_shot", "cheat_power_bombs", "cheat_ammo", "cheat_elemental_ammo", "cheat_arm_cannon", "cheat_crystals"}) draw_opt(k);
+    section("CHEATS: SAMUS"); for (const char* k : {"cheat_health", "cheat_jumps", "cheat_speed", "cheat_walls", "cheat_flare_timer"}) draw_opt(k);
+    section("CHEATS: COMBAT"); for (const char* k : {"cheat_one_hit", "cheat_two_hit", "cheat_ally_health", "cheat_ally_dying"}) draw_opt(k);
 }
 
 static void page_audio() {
@@ -515,13 +613,14 @@ static void page_controls() {
         std::string f = pick_file(g_hwnd, "Choose SDL2.dll", L"SDL2", L"SDL2.dll");
         if (!f.empty()) { if (CopyFileW(wide(f).c_str(), wide(join(P.exedir, "SDL2.dll")).c_str(), FALSE)) flash("SDL2.dll installed: restart the launcher to use it"); else flash("Copy failed"); }
     }
-    section("MOUSE"); draw_opt("mouse_aim"); if (getb("mouse_aim")) draw_opt("mouse_sensitivity");
-#else   // controllers come from the system's SDL2 (backend_x11.c); the game mouse is Windows-only
+#else   // controllers come from the system's SDL2 (backend_x11.c)
     page_title("CONTROLS", "Pair Bluetooth controllers in your desktop's settings first. With SDL2 the game supports Switch Pro, Joy-Con, DualShock 4, "
                "DualSense, 8BitDo, Xbox and Steam Deck controls over USB or Bluetooth.");
     section("CONTROLLER SUPPORT");
     row_text("SDL2", pads_sdl_loaded() ? "Found on this system" : "Not found: install SDL2 (libSDL2-2.0.so.0) for controllers", pads_sdl_loaded() ? C_OK : C_WARN);
 #endif
+    section("MOUSE"); draw_opt("mouse_look");
+    if (getb("mouse_look")) { draw_opt("mouse_sensitivity"); draw_opt("mouse_invert_y"); draw_opt("mouse_deadzone"); }
     section("BUTTON ICONS");
     draw_opt("button_icons");
     for (int i = 0; i < 3; i++) {
@@ -557,7 +656,7 @@ static void page_controls() {
           dl->AddText({b0.x + S(2), q.y + h - S(30)}, C_DIM, i ? "ZR" : "ZL"); }
       PromptStyle st = prompt_resolve(g_prompts, s.name.c_str()); float x = q.x + S(450), y = q.y + S(36);
       for (int b : {0, 1, 2, 3, 6, 7, 4, 5, 10, 11, 12, 13, 14, 15}) { bool on = (s.phys >> b) & 1;
-          if (on) dl->AddCircleFilled({x, y}, S(19), IM_COL32(226, 30, 44, 120));
+          if (on) dl->AddCircleFilled({x, y}, S(19), alpha(C_RED, 120));
           draw_prompt(dl, {x, y}, S(15), b, st); x += S(50); if (x > q.x + w - S(40)) { x = q.x + S(450); y += S(50); } }
       if (s.phys >> 30 & 1) dl->AddText({q.x + S(450), q.y + h - S(30)}, C_CYAN, "HOME / GUIDE pressed");
     }
@@ -592,11 +691,14 @@ static void page_controls() {
               else { memcpy(g_nav.bind, b, sizeof b); flash("Two actions share a button: pick a different one (not saved until each action has its own)"); } }
     if (row_button("##nr", "Reset menu buttons", "RESET")) { for (int i = 0; i < NAV_COUNT; i++) g_nav.bind[i] = NAV_DEFAULT[i]; set("launcher_bindings", bindings_to_string(g_nav.bind)); flash("Menu buttons reset"); }
     help_text("Locked out? Hold + and - together for 3 seconds on any screen, or use the keyboard (arrows, Enter, Esc) or the mouse.");
-    section("KEYBOARD (BUILT IN)");
-    const char* kb[][2] = {{"D-pad", "Arrow keys"}, {"Left stick", "W A S D"}, {"Right stick", "I J K L"}, {"A", "X or Space"}, {"B (jump)", "Z"}, {"X", "C"}, {"Y", "V"},
-                           {"L / R", "Q / E"}, {"ZL / ZR", "1 / 3"}, {"+ (pause) / - (map)", "Enter / Backspace"}, {"Menu", "F1"}, {"Screenshot", "F3 (F8 full resolution)"},
-                           {"Record video", "F7"}, {"Fullscreen", "F11 or Alt+Enter"}, {"Fast forward", "Tab"}, {"Quit", "Esc"},
-                           {"Free aim (L)", "Hold right mouse button, move the mouse"}, {"Shoot (Y)", "Left mouse button"}, {"Missiles (R)", "Middle mouse button"}};
+    section("KEYBOARD AND MOUSE (DEFAULTS)");
+    help_text("PrimeHack-style. In game, F1 > Controls changes any of them (or key_* and mouse_buttons in the .ini).");
+    const char* kb[][2] = {{"Move", "W A S D or arrow keys"}, {"Camera", "Mouse (I J K L)"}, {"Fire, charge, interact (A)", "Left mouse button or Enter"},
+                           {"Lock on, grapple, scan (ZL)", "Right mouse button or Shift"}, {"Secondary weapon (R)", "Middle mouse button or F"},
+                           {"Jump, dodge (B)", "Space"}, {"Morph ball (Y)", "Ctrl"}, {"Visors, spring ball (X)", "E or Alt"}, {"L", "Q"},
+                           {"D-pad weapons (right, left, up, down)", "1  2  3  4"}, {"+ (Vi-O-La)", "R"}, {"- (pause)", "Tab or `"}, {"Menu", "F1"},
+                           {"Screenshot", "F3 (F8 full resolution)"}, {"Record video", "F7"}, {"Fullscreen", "F11 or Alt+Enter"},
+                           {"Fast forward (if on)", "Tab"}, {"Game's own menu (-)", "Esc"}, {"Quit", "Close the window, or QUIT GAME in F1"}};
     for (auto& r : kb) row_text(r[0], r[1]);
 }
 
@@ -632,18 +734,97 @@ static void page_mods() {
     help_text("A mod is a folder with a 'romfs' inside, laid out like the game's own RomFS. Atmosphere-style zips (atmosphere/contents/010019A01E2F2000/romfs) are recognised.");
 }
 
+// ---------------------------------------------------------------- EXTRACT SHADERS (Linux): Advanced > Shaders, and its dialog
+// The game program reads the player's own game files and translates their shaders into shader_cache
+// (runtime/shader_extract.inc; fe_sys_linux.cpp shaders_start); the dialog shows its progress lines
+static bool g_xs_open, g_xs_focus;
+#ifndef _WIN32
+static SetupJob g_xjob; static double g_xjob_t1;
+struct XsStatus { bool have = false; std::string date; long programs = 0, translations = 0; double mb = 0; };
+static XsStatus xs_status(bool refresh = false) {   // shader_cache/extracted.txt, written when an extraction finished
+    static XsStatus s; static double at = -10;
+    if (!refresh && ImGui::GetTime() - at < 2) return s;
+    at = ImGui::GetTime(); s = XsStatus();
+    std::string t = read_text(join(P.exedir, "shader_cache/extracted.txt")), file;
+    for (size_t i = 0; i < t.size();) {
+        size_t e = t.find('\n', i); if (e == std::string::npos) e = t.size();
+        std::string l = t.substr(i, e - i); i = e + 1; size_t sp = l.find(' '); if (sp == std::string::npos) continue;
+        std::string k = l.substr(0, sp), v = l.substr(sp + 1);
+        if (k == "file") file = v; else if (k == "date") s.date = v; else if (k == "programs") s.programs = atol(v.c_str());
+        else if (k == "translations") s.translations = atol(v.c_str()); else if (k == "megabytes") s.mb = atof(v.c_str());
+    }
+    // the store is named after the shader translator's version: after an update that changed it, the game removes the old one
+    s.have = !file.empty() && file.find('/') == std::string::npos && file_exists(join(P.exedir, "shader_cache/" + file));
+    return s;
+}
+static void xs_begin() { g_xjob = SetupJob(); g_xjob.t0 = ImGui::GetTime(); shaders_start(g_xjob); g_xs_open = true; g_xs_focus = true; }
+static void xs_rows() {
+    XsStatus s = xs_status();
+    row_text("Extracted from your game files", s.have ? fmt("%ld shaders, %.0f MB (%s)", s.programs, s.mb, s.date.c_str()).c_str() : "Not yet");
+    if (row_button("##xs", "Extract the shaders from your game files", s.have ? "AGAIN" : "EXTRACT")) xs_begin();
+    help_text("Reads your own game files and translates every shader in them ahead of time, so the game has them ready when an area loads. "
+              "Takes a few minutes; extract them again after an update. Your graphics driver still compiles each shader the first time it is loaded, in the background.");
+}
+static void xs_dialog(float W, float H) {
+    setup_lock();
+    float pct = g_xjob.pct; std::string stage = g_xjob.stage, msg = g_xjob.message, err = g_xjob.error; bool running = g_xjob.running, done = g_xjob.done, failed = g_xjob.failed;
+    setup_unlock();
+    bool over = !running, ok = over && done && !failed;
+    static bool was_running;
+    if (was_running && over) { g_xjob_t1 = ImGui::GetTime(); xs_status(true); g_xs_focus = true; flash(ok ? "Shaders extracted" : "Shader extraction stopped");
+        if (!ok) remove(join(P.exedir, "shader_cache/extracted.tmp").c_str()); }   // what a stopped run had written
+    was_running = running;
+    nav_frame_begin();   // the page behind stays drawn, but up / down only move between the dialog's buttons
+    if (g_xs_focus) { g_focus_first = true; g_xs_focus = false; }
+    ImGui::SetNextWindowPos({0, 0}); ImGui::SetNextWindowSize({W, H});
+    ImGui::Begin("##xsdlg", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground);
+    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+    ImDrawList* dl = ImGui::GetWindowDrawList(); dl->AddRectFilled({0, 0}, {W, H}, IM_COL32(0, 0, 0, 175));
+    float pw = std::min(S(1000), W - S(60)), ph = std::min(S(500), H - S(60)); ImVec2 a((W - pw) / 2, (H - ph) / 2), b(a.x + pw, a.y + ph);
+    chamfer_rect(dl, a, b, S(14), IM_COL32(9, 15, 27, 250), C_CYAN, 1.5f);
+    ImGui::SetCursorScreenPos({a.x + S(40), a.y + S(30)});
+    ImGui::BeginChild("##xsbody", {pw - S(80), ph - S(50)}, 0, ImGuiWindowFlags_NoBackground);
+    page_title(ok ? "SHADERS EXTRACTED" : over ? "EXTRACTION STOPPED" : "EXTRACTING SHADERS",
+               ok ? "The game reads them from its shader_cache folder when it needs them." :
+               over ? "" : "Reading your game files and translating every shader in them. You can leave this running.");
+    double el = (over ? g_xjob_t1 : ImGui::GetTime()) - g_xjob.t0;
+    progress_bar(ok ? 1.0f : pct / 100.0f, {ImGui::GetContentRegionAvail().x, S(54)},
+                 ok ? "100%  \xE2\x80\x94  Done" : fmt("%.0f%%  \xE2\x80\x94  %s", pct, stage.c_str()).c_str());
+    std::string eta = pct > 3 && running ? fmt("   \xC2\xB7   about %d min left", (int)ceil(el * (100 - pct) / pct / 60)) : "";
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(C_DIM));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
+    ImGui::Text("%s   \xC2\xB7   %d:%02d%s%s", msg.c_str(), (int)el / 60, (int)el % 60, over ? "" : " elapsed", eta.c_str());
+    ImGui::PopTextWrapPos(); ImGui::PopStyleColor();
+    if (over && !ok) {
+        ImGui::Dummy({1, S(6)}); ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(C_RED_HI));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x); ImGui::TextUnformatted(err.c_str()); ImGui::PopTextWrapPos(); ImGui::PopStyleColor();
+    }
+    ImGui::Dummy({1, S(18)});
+    if (running) { if (row_button("##xscancel", "Stop extracting (nothing is kept; the game works as before)", "CANCEL")) setup_cancel(g_xjob); }
+    else {
+        if (big_button("##xsclose", "CLOSE", {S(280), S(60)})) g_xs_open = false;
+        if (!ok && row_button("##xslog", "Open the log (shaders.log)", "OPEN")) open_in_notepad(join(P.exedir, "shaders.log"));
+    }
+    ImGui::EndChild();
+    ImGui::End();
+}
+#endif
+
 static void page_advanced() {
     page_title("ADVANCED", "Shaders, CPU, memory, diagnostics and recommendations.");
     section("RECOMMENDED FOR THIS PC");
     {
         Rec r = recommend();
         row_text("Detected", hw_line().c_str());
-        help_text((r.summary + (r.renderer == "vulkan_native" ? " Also: docked, shaders saved as you play, 60 FPS loading screens."
-                                                              : " Also: docked, shaders built before playing, 60 FPS loading screens.")).c_str());
+        help_text((r.summary + (r.renderer == "vulkan_native" ? " Also: shaders saved as you play, 60 FPS loading screens."
+                                                              : " Also: shaders built before playing, 60 FPS loading screens.")).c_str());
         if (row_button("##rec", "Apply the recommended settings", "APPLY", true)) { apply_rec(r); flash("Recommended settings applied"); }
         if (!r.note.empty()) help_text(r.note.c_str());
     }
     section("SHADERS"); draw_opt("wait_for_shaders"); draw_opt("prebuild_shaders"); draw_opt("low_priority_shader_compiler");
+#ifndef _WIN32
+    xs_rows();
+#endif
     section("CPU"); draw_opt("sleep_waits"); draw_opt("texture_threads");
     section("MEMORY"); draw_opt("memory_gb");
 #ifdef _WIN32   // the F7 recorder is Media Foundation
@@ -696,15 +877,15 @@ static void sidebar(ImVec2 a, ImVec2 b) {
     ImGui::SetNextWindowPos(a); ImGui::SetNextWindowSize({b.x - a.x, b.y - a.y});
     ImGui::Begin("##side", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoFocusOnAppearing);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(a, b, IM_COL32(3, 6, 12, 200)); dl->AddLine({b.x - 1, a.y}, {b.x - 1, b.y}, C_LINE);
+    dl->AddRectFilled(a, b, alpha(C_BG0, 200)); dl->AddLine({b.x - 1, a.y}, {b.x - 1, b.y}, C_LINE);
     logo(dl, {a.x + S(30), a.y + S(36)}, S(30), false);
     float y = a.y + S(160);
     for (int p = PG_PLAY; p < PG_COUNT; p++) {
         ImVec2 r0(a.x, y), r1(b.x, y + S(52));
         ImGui::SetCursorScreenPos(r0); bool c = ImGui::InvisibleButton(fmt("##nav%d", p).c_str(), {b.x - a.x, S(52)}); bool h = ImGui::IsItemHovered();
         bool sel = g_page == p;
-        if (sel) { dl->AddRectFilledMultiColor(r0, r1, IM_COL32(226, 30, 44, 70), IM_COL32(226, 30, 44, 0), IM_COL32(226, 30, 44, 0), IM_COL32(226, 30, 44, 70)); dl->AddRectFilled(r0, {r0.x + S(5), r1.y}, C_RED); }
-        else if (h) dl->AddRectFilled(r0, r1, IM_COL32(64, 214, 255, 18));
+        if (sel) { dl->AddRectFilledMultiColor(r0, r1, alpha(C_RED, 70), alpha(C_RED, 0), alpha(C_RED, 0), alpha(C_RED, 70)); dl->AddRectFilled(r0, {r0.x + S(5), r1.y}, C_RED); }
+        else if (h) dl->AddRectFilled(r0, r1, alpha(C_CYAN, 18));
         dl->AddText(ImGui::GetFont(), ImGui::GetFontSize() * 0.95f, {a.x + S(34), y + S(14)}, sel ? IM_COL32(255, 255, 255, 255) : C_DIM, PAGE_NAMES[p]);
         if (c) go((Page)p);
         y += S(54);
@@ -718,6 +899,7 @@ static void frame() {
     ImGuiIO& io = ImGui::GetIO(); float W = io.DisplaySize.x, H = io.DisplaySize.y;
     float sc = std::max(0.55f, std::min(2.2f, std::min(H / 1080.0f, W / 1700.0f)));
     if (fabsf(sc - g_scale) > 0.01f) apply_style(sc);
+    theme_sync();
     ImDrawList* bg = ImGui::GetBackgroundDrawList(); background(bg, {0, 0}, {W, H}, (float)ImGui::GetTime(), false);
     if (g_page == PG_SETUP) { if (g_page_changed) { g_focus_first = true; g_page_changed = false; } setup_screen({0, 0}, {W, H - S(70)}); }
     else {
@@ -736,11 +918,14 @@ static void frame() {
         }
         ImGui::EndChild();
         ImGui::End();
+#ifndef _WIN32
+        if (g_xs_open) xs_dialog(W, H - S(70));
+#endif
     }
     // footer: prompts and messages
     ImGui::SetNextWindowPos({0, H - S(70)}); ImGui::SetNextWindowSize({W, S(70)});
     ImGui::Begin("##foot", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing);
-    ImDrawList* dl = ImGui::GetWindowDrawList(); dl->AddRectFilled({0, H - S(70)}, {W, H}, IM_COL32(2, 4, 9, 230)); dl->AddLine({0, H - S(70)}, {W, H - S(70)}, C_LINE);
+    ImDrawList* dl = ImGui::GetWindowDrawList(); dl->AddRectFilled({0, H - S(70)}, {W, H}, alpha(C_BG0, 230)); dl->AddLine({0, H - S(70)}, {W, H - S(70)}, C_LINE);
     float x = S(30);
     if (g_nav.any_pad && g_nav.enabled) {
         PromptStyle st = prompt_resolve(g_prompts, g_pad.name.c_str());
@@ -773,7 +958,11 @@ static void handle_nav() {
     g_row.pad_right = g_nav.right || ImGui::IsKeyPressed(ImGuiKey_RightArrow);
     g_row.confirm = g_nav.act[NAV_CONFIRM];
     bool back = g_nav.act[NAV_BACK] || ImGui::IsKeyPressed(ImGuiKey_Escape);
-    if (g_page != PG_SETUP) {
+    if (g_xs_open) {   // the EXTRACT SHADERS dialog: Back closes it once it has finished; no page changes under it
+#ifndef _WIN32
+        if (back && !g_xjob.running) g_xs_open = false;
+#endif
+    } else if (g_page != PG_SETUP) {
         if (g_nav.act[NAV_PREV] || ImGui::IsKeyPressed(ImGuiKey_PageUp)) go((Page)(g_page <= PG_PLAY ? PG_ABOUT : g_page - 1));
         if (g_nav.act[NAV_NEXT] || ImGui::IsKeyPressed(ImGuiKey_PageDown)) go((Page)(g_page >= PG_ABOUT ? PG_PLAY : g_page + 1));
         if (back && g_page != PG_PLAY) go(PG_PLAY);
@@ -831,7 +1020,7 @@ static void test_tick() {
     if (getenv("SWR_FE_AUTOSET") && g_frame_no == 30) {   // presses AUTO-SET, writes what was detected and picked, then quits
         Rec r = recommend(); apply_rec(r); g_ini.save(); g_ini_dirty = false;
         const char* rp = getenv("SWR_FE_RESULT"); FILE* f = rp ? fopen(rp, "a") : nullptr;
-        if (f) { fprintf(f, "autoset tier=%s detected=%s | picked=%s | note=%s\n", g_hw.tier.c_str(), hw_line().c_str(), r.summary.c_str(), r.note.c_str()); fclose(f); }
+        if (f) { fprintf(f, "autoset tier=%s level=%d detected=%s | picked=%s | note=%s\n", g_hw.tier.c_str(), hw_level(), hw_line().c_str(), r.summary.c_str(), r.note.c_str()); fclose(f); }
         g_quit = true;
     }
     if (getenv("SWR_FE_REPORT") && g_frame_no == 30) {   // presses REPORT, writes the zip and the page it would open, then quits
@@ -852,6 +1041,17 @@ static void test_tick() {
         if (g_ss == SS_DONE && g_restart_after_setup) { g_do_restart = true; g_quit = true; }
         if ((u.stage == UP_CURRENT || u.stage == UP_ERROR || g_ss == SS_FAILED) && !g_job.running) g_quit = true;   // test over
     }
+#ifndef _WIN32
+    if (getenv("SWR_FE_EXTRACT")) {   // opens Advanced and presses EXTRACT; quits a few seconds after it finished
+        static int st; static double t_end;
+        if (st == 0 && g_frame_no >= 20) { go(PG_ADVANCED); st = 1; }
+        else if (st == 1 && g_frame_no >= 40) { xs_begin(); st = 2; }
+        else if (st == 2 && !g_xjob.running) { t_end = ImGui::GetTime(); st = 3; }
+        else if (st == 3 && ImGui::GetTime() - t_end > 3) { const char* rp = getenv("SWR_FE_RESULT"); FILE* f = rp ? fopen(rp, "a") : nullptr;
+            if (f) { XsStatus s = xs_status(true); fprintf(f, "extract done=%d failed=%d error=%s have=%d programs=%ld translations=%ld mb=%.0f\n", (int)g_xjob.done, (int)g_xjob.failed, g_xjob.error.c_str(), s.have, s.programs, s.translations, s.mb); fclose(f); }
+            g_quit = true; }
+    }
+#endif
     static const char* rp = getenv("SWR_FE_RESULT"); static double last;
     static unsigned last_nav;
     ImGuiContext& gx = *ImGui::GetCurrentContext();
@@ -868,8 +1068,6 @@ static void fe_prepare() {
     g_old = find_old_installs();
     if (g_test && getenv("SWR_FE_NO_OLD")) g_old.clear();   // tests: a PC with no earlier installation
     g_base = g_ini.get("setup_base", ""); g_update = g_ini.get("setup_update", "");
-    // Portuguese (9, pt-BR 17) is not offered: the game is given English then (svc_core.c game_lang), and the menu shows that
-    { std::string l = g_ini.get("language", ""); if (l == "9" || l == "17") { set("language", "1"); g_ini.save(); g_ini_dirty = false; } }
     bindings_from_string(g_ini.get("launcher_bindings", "1,0,6,7,10").c_str(), g_nav.bind); memcpy(g_old_bind, g_nav.bind, sizeof g_old_bind);
     g_nav.enabled = g_ini.get("launcher_nav", "1") != "0"; g_prompts = prompt_style_from(g_ini.get("launcher_prompts", "auto").c_str());
     GameCheck gc = check_installed(); g_page = (gc.code_ok && gc.data_ok) ? PG_PLAY : PG_SETUP; g_first_install = !gc.code_ok;
@@ -879,6 +1077,55 @@ static void fe_prepare() {
 } // namespace fe
 
 using namespace fe;
+
+// ---------------------------------------------------------------- --prepare: setup with no window (RecompLauncher)
+// "--prepare --base GAME [--update UPDATE] [--keys prod.keys]" (or --base=GAME ...): the Play screen's setup, run by a launcher
+// (recomplauncher.json prepare) that shows the progress itself. Prints "progress <0-1> <text>" lines, exits 0 when the game is
+// built, 2 when setup stopped (the reason on the last line and in setup.log), 3 for wrong arguments, 130 when stopped.
+// With the game data already installed (a rebuild after an update) it rebuilds from that, as REBUILD on the Play screen does,
+// so the player's files are not unpacked again
+#ifndef _WIN32
+static volatile sig_atomic_t g_prep_stop;
+static void prep_signal(int) { g_prep_stop = 1; }
+#endif
+extern "C" int fe_prepare_cli(int argc, char** argv, const char* exedir, const char* exename) {
+    P.init(exedir, exename);
+    SetupJob j;
+    for (int i = 2; i < argc; i++) {
+        std::string a = argv[i];
+        for (const char* k : {"--base", "--update", "--keys"}) {
+            std::string v; size_t n = strlen(k);
+            if (a == k && i + 1 < argc) v = argv[++i];
+            else if (a.compare(0, n + 1, std::string(k) + "=") == 0) v = a.substr(n + 1);
+            else continue;
+            (k[2] == 'b' ? j.base : k[2] == 'u' ? j.update : j.keys) = v; break;
+        }
+    }
+    if (check_installed().data_ok) { j.base = P.data; j.update.clear(); j.keys.clear(); printf("progress 0 Rebuilding from the installed game files\n"); }
+    else if (j.base.empty()) { printf("Setup needs your game: --prepare --base <your .xci / .nsp or extracted folder> [--update <the update .nsp>] [--keys <prod.keys>]\n"); return 3; }
+#ifndef _WIN32
+    signal(SIGTERM, prep_signal); signal(SIGINT, prep_signal); signal(SIGHUP, prep_signal);
+#endif
+    if (!setup_start(j)) { printf("%s\n", j.error.c_str()); fflush(stdout); return 2; }
+    std::string last; bool stopping = false;
+    for (;;) {
+        setup_lock(); float pct = j.pct; std::string stage = j.stage, msg = j.message; bool running = j.running; setup_unlock();
+        std::string line = fmt("progress %.3f %s%s%s", std::max(0.0f, std::min(1.0f, pct / 100.0f)), stage.c_str(), msg.empty() ? "" : ": ", msg.c_str());
+        if (line != last) { printf("%s\n", line.c_str()); fflush(stdout); last = line; }
+        if (!running) break;
+#ifndef _WIN32
+        if (g_prep_stop && !stopping) { stopping = true; setup_cancel(j); }   // python and every gcc it started (their own process group)
+        usleep(250000);
+#else
+        Sleep(250);   // a launcher that ends this process closes the setup's job object, which ends python and gcc too
+#endif
+    }
+    if (j.cancelled || stopping) { printf("Setup stopped: it continues where it was the next time\n"); fflush(stdout); return 130; }
+    if (j.failed || !j.done) { printf("%s\n", j.error.empty() ? "Setup stopped (see setup.log in the game folder)" : j.error.c_str()); fflush(stdout); return 2; }
+    update_setup_done();
+    printf("progress 1 Done\n"); fflush(stdout);
+    return 0;
+}
 
 // ---------------------------------------------------------------- entry points (backend_win32.c)
 #ifdef _WIN32

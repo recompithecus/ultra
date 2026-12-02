@@ -60,6 +60,23 @@ def key_candidates():
     return dirs
 
 
+def keys_newest(path):
+    """the highest master_key_XX a keys file lists (only the names are read), -1 for none"""
+    top = -1
+    try:
+        with open(path, 'r', errors='replace') as f:
+            for ln in f:
+                k = ln.partition('=')[0].strip().lstrip('\ufeff').lower()
+                if k.startswith('master_key_') and '=' in ln:
+                    try:
+                        top = max(top, int(k[11:], 16))
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return top
+
+
 def find_keys(given):
     """the player's prod.keys (and title.keys beside it, if any): --keys, SWR_KEYS, else where emulators keep them"""
     for p in (given, os.environ.get('SWR_KEYS', '')):
@@ -68,9 +85,14 @@ def find_keys(given):
             if not os.path.isfile(p):
                 raise Fail('The keys file does not exist: %s' % p)
             return p
-    for d in key_candidates():
-        if os.path.isfile(os.path.join(d, 'prod.keys')):
-            return os.path.join(d, 'prod.keys')
+    # several copies (an old ~/.switch one and a newer one an emulator keeps): the one from the newest firmware, as a newer
+    # game needs its master key; the first found on a tie
+    found = [os.path.join(d, 'prod.keys') for d in key_candidates() if os.path.isfile(os.path.join(d, 'prod.keys'))]
+    if found:
+        best = max(found, key=lambda p: (keys_newest(p), -found.index(p)))
+        if len(found) > 1:
+            log('Keys files found: %s; using %s (the newest master key)' % (', '.join('%s (master_key_%02x)' % (p, keys_newest(p)) for p in found), best))
+        return best
     raise Fail('Your Switch keys (prod.keys) were not found. A .xci or .nsp is encrypted: dump the keys from your own Switch '
                '(Lockpick_RCM) and put prod.keys in %s. Or extract the game with an emulator and choose the folder instead.'
                % key_candidates()[0])
@@ -445,7 +467,12 @@ def main():
         import switchrecomp, nxloader, codegen   # the SwitchRecomp translator, bundled next to this script
         gen_marker = os.path.join(build, '.generated')
         gen_key = hashlib.sha1(open(os.path.join(ex_dst, 'main'), 'rb').read()[:0x100] + (open(PATCHES, 'rb').read() if os.path.isfile(PATCHES) else b'')
-                               + open(os.path.join(HERE, 'codegen.py'), 'rb').read() + open(os.path.join(HERE, 'metroid_perf.py'), 'rb').read()).hexdigest()
+                               + open(os.path.join(HERE, 'codegen.py'), 'rb').read() + open(os.path.join(HERE, 'metroid_perf.py'), 'rb').read()
+                               + open(os.path.join(HERE, 'logic_rate.py'), 'rb').read()
+                               + open(os.path.join(HERE, 'mouse_aim.py'), 'rb').read()
+                               # the instruction templates, and the switch that turns the second inline SIMD tier on
+                               + open(os.path.join(HERE, 'a64.py'), 'rb').read()
+                               + ('simd_inline=%s' % os.environ.get('SWR_SIMD_INLINE', '0')).encode()).hexdigest()
         if os.path.isfile(gen_marker) and open(gen_marker).read().strip() == gen_key:
             log('Generated code already in place: kept')
             files = sorted(os.path.join(build, f) for f in os.listdir(build) if f.startswith('code_') and f.endswith('.c'))
@@ -494,10 +521,16 @@ def main():
         P(31, 'Compiling with GCC', '0 of %d files' % len(files))
 
         if WIN:
-            cc = os.path.join(HERE, 'gcc', 'Library', 'bin', 'gcc.exe')   # always the bundled one, never a gcc on PATH
+            # the bundled GCC, never one that merely happens to be on PATH; a build from source names its own with $CC
+            cc = os.path.join(HERE, 'gcc', 'Library', 'bin', 'gcc.exe')
             cc = cc if os.path.isfile(cc) else None
+            if not cc and os.environ.get('CC'):
+                cc = shutil.which(os.environ['CC'])
+                if not cc:
+                    raise Fail('CC is set to %s, which was not found.' % os.environ['CC'])
             if not cc:
-                raise Fail('The bundled GCC is missing (recompiler\\gcc). Extract the release again.')
+                raise Fail('The bundled GCC is missing (recompiler\\gcc). Extract the release again '
+                           '(a build from source: set CC to a MinGW-w64 gcc.exe, for example MSYS2 UCRT64\'s).')
         else:
             # $CC, else the GCC bundled next to this script (the AppImage's recompiler/gcc), else the system's
             cc = shutil.which(os.environ['CC']) if os.environ.get('CC') else None
