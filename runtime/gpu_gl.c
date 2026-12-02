@@ -34,7 +34,8 @@ static NamePool tex_names,buffer_names,fbo_names,vao_names,sampler_names;
 static u64 name_allocations,name_batches,name_wait_ns;
 static void name_pool_get(NamePool*pool,NameGenerator gen,GLsizei n,GLuint*out){
   if(n<=0){gen(n,out);return;}
-  if(getenv("SWR_NO_NAME_POOL")){u64 start=plat_ns();gen(n,out);name_wait_ns+=plat_ns()-start;name_batches++;name_allocations+=(u32)n;return;}
+  static int nopool=-1; if(nopool<0) nopool=getenv("SWR_NO_NAME_POOL")!=NULL;
+  if(nopool){u64 start=plat_ns();gen(n,out);name_wait_ns+=plat_ns()-start;name_batches++;name_allocations+=(u32)n;return;}
   for(GLsizei i=0;i<n;i++){if(!pool->left){u64 start=plat_ns();gen(1024,pool->ids);name_wait_ns+=plat_ns()-start;name_batches++;pool->left=1024;}out[i]=pool->ids[--pool->left];name_allocations++;}
 }
 static void pooled_textures(GLsizei n,GLuint*out){name_pool_get(&tex_names,p_glGenTextures,n,out);}
@@ -87,8 +88,17 @@ static int q_pop(Work* w, i64 timeout){
   *w=q[qt]; qt=(qt+1)%QN; pc_signal(&g_qspace); pm_unlock(&g_ql); return 1; }
 
 /* ============================================================ GL helpers */
+/* Every source goes to the driver with a comment unique to this compile. Mesa skips the GLSL compile of a source it has seen
+   before and expects the link to come from its disk cache; when that lookup misses, Mesa 26.2.6 links a shader with no IR and
+   crashes in link_intrastage_shaders (a read at address 8 on a compile thread, rarely, seconds into a new area). A source never
+   seen before always compiles, and the compiled-code cache under it is keyed by the shader, not this text, so it still hits.
+   Only what reaches the driver changes: Sh.src and the cache keys made from it don't */
+static void sh_source(GLuint sh, const char* src){
+  static u64 base; static volatile u64 count; if(!base) base=plat_ns();
+  char nonce[40]; snprintf(nonce,sizeof nonce,"\n// swr %016llx\n",(unsigned long long)(base^__atomic_add_fetch(&count,1,__ATOMIC_RELAXED)));
+  const char* parts[2]={src,nonce}; glShaderSource(sh,2,parts,NULL); }
 static GLuint compile(GLenum type, const char* src, char* err, int errn){
-  GLuint s=glCreateShader(type); glShaderSource(s,1,&src,NULL); glCompileShader(s); GLint ok=0; glGetShaderiv(s,GL_COMPILE_STATUS,&ok);
+  GLuint s=glCreateShader(type); sh_source(s,src); glCompileShader(s); GLint ok=0; glGetShaderiv(s,GL_COMPILE_STATUS,&ok);
   if(!ok){ if(err) glGetShaderInfoLog(s,errn,NULL,err); glDeleteShader(s); return 0; } return s; }
 
 static GLuint link2(GLuint a, GLuint b, GLuint c3){
@@ -101,9 +111,6 @@ static GLuint link2(GLuint a, GLuint b, GLuint c3){
 extern int snxvk_dlss_mode;
 static char* dlg_vs_xfb(char* src){
   static const char* decl="out gl_PerVertex { invariant vec4 gl_Position;";
-#ifdef SWR_RELEASE
-  return src;
-#endif
   if(snxvk_dlss_mode<=0 || !src) return src;
   char* d=strstr(src,decl); char* nl=strchr(src,'\n'); if(!d || !nl || nl>d) return src;
   static const char* ext="#extension GL_ARB_enhanced_layouts : require\n";
@@ -116,7 +123,7 @@ static char* dlg_vs_xfb(char* src){
 /* ============================================================ formats */
 typedef struct { GLenum ifmt, fmt, type; u8 bpp, bw, bh, compressed, depth, is_int, astc, dec; } GlFmt;
 /* GLES: anything the hw can't sample gets decoded on the CPU */
-int g_gles; static int g_has_astc, g_has_s3tc, g_has_rgtc, g_has_bptc;
+int g_gles; static int g_has_astc, g_has_s3tc, g_has_rgtc, g_has_bptc, g_has_dp;
 extern int swr_bc_decode(int kind, const u8* src, u32 w, u32 h, u32* out);
 
 static GlFmt F(GLenum i, GLenum f, GLenum t, int bpp){ GlFmt r={i,f,t,(u8)bpp,1,1,0,0,0,0,0}; r.is_int=(f==GL_RGBA_INTEGER||f==GL_RG_INTEGER||f==GL_RED_INTEGER); return r; }
@@ -162,7 +169,9 @@ static GlFmt tic_format(u32 w0, int srgb){
     case 0x42: r=FASTC(6,6); break; case 0x55: r=FASTC(8,5); break; case 0x52: r=FASTC(8,6); break; case 0x44: r=FASTC(8,8); break;
     case 0x56: r=FASTC(10,5); break; case 0x57: r=FASTC(10,6); break; case 0x53: r=FASTC(10,8); break; case 0x45: r=FASTC(10,10); break;
     case 0x54: r=FASTC(12,10); break; case 0x46: r=FASTC(12,12); break;
-    case 0x29: case 0x2A: case 0x2B: r= FD(GL_DEPTH24_STENCIL8,GL_DEPTH_STENCIL,GL_UNSIGNED_INT_24_8,4); break;
+    /* 0x0E G24R8: the same depth-stencil data with the stencil in red (a stencil read, tic_stencil_read). Unknown here, it
+       bound nothing and the fog pass got stencil 0 everywhere: the Ice Belt lake disappeared in fog */
+    case 0x0E: case 0x29: case 0x2A: case 0x2B: r= FD(GL_DEPTH24_STENCIL8,GL_DEPTH_STENCIL,GL_UNSIGNED_INT_24_8,4); break;
     case 0x2F: r= FD(GL_DEPTH_COMPONENT32F,GL_DEPTH_COMPONENT,GL_FLOAT,4); break;
     case 0x30: r= FD(GL_DEPTH32F_STENCIL8,GL_DEPTH_STENCIL,GL_FLOAT_32_UNSIGNED_INT_24_8_REV,8); break;   /* ZF32_X24S8 */
     case 0x3A: r= FD(GL_DEPTH_COMPONENT16,GL_DEPTH_COMPONENT,GL_UNSIGNED_SHORT,2); break;
@@ -299,7 +308,8 @@ static UploadScratch upload_linear,upload_source,upload_decoded;
 static u64 upload_allocations;
 static u8* upload_buffer(UploadScratch*b,u64 n){
   if(!n)n=1;
-  if(n>16ull*1024*1024 || getenv("SWR_NO_UPLOAD_SCRATCH")){upload_allocations++;return malloc((size_t)n);}
+  static int noscr=-1; if(noscr<0) noscr=getenv("SWR_NO_UPLOAD_SCRATCH")!=NULL;
+  if(n>16ull*1024*1024 || noscr){upload_allocations++;return malloc((size_t)n);}
   if(n>b->capacity){u8*p=realloc(b->data,(size_t)n);upload_allocations++;if(!p)return NULL;b->data=p;b->capacity=n;}
   return b->data;
 }
@@ -450,6 +460,14 @@ static void gmem_read_par(u64 gva, u8* dst, u64 size){ if(g_cs_any) cs_mem_need(
 static inline void lin_rel(u8* lin, int bps){ if(bps<0) upload_release(&upload_linear,lin); }
 static u64 g_upl_t0;
 static u64 st_tchk_ns, st_tupl_ns, st_tb_lookup, st_tb_samp, st_tb_rest, st_tb_bind, st_tb_crop, st_tb_lay, st_tb_vol, st_tb_pre;   /* texture time split: change-check hashing, uploads */
+/* any nonzero byte, 64 at a time. A 3D texture's memory is checked for data before it is uploaded (an empty one isn't
+   bound, zero3d); byte by byte, Prime 4's 150 MB volumes took about 100 ms of an area load on the GPU thread */
+static int mem_nonzero(const u8* p, u64 n){ u64 i=0;
+  for(;i<n && ((uintptr_t)(p+i)&7);i++) if(p[i]) return 1;
+  for(;i+64<=n;i+=64){ const u64* q=(const u64*)(p+i); if(q[0]|q[1]|q[2]|q[3]|q[4]|q[5]|q[6]|q[7]) return 1; }
+  for(;i<n;i++) if(p[i]) return 1;
+  return 0; }
+static u64 st_zero3d_skip, st_zero3d_bytes;
 static void tex_upload_(Tex* t);
 static void tex_upload(Tex* t){ u64 t0=plat_ns(); tex_upload_(t); st_tupl_ns+=plat_ns()-t0; }
 static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t->size; u64 upload_start=plat_ns(), upload_read_ns=0, upload_unpack_ns=0, upload_decode_ns=0, upload_driver_ns=0, upload_stage;
@@ -488,7 +506,16 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
       u8* src= direct? direct : upload_buffer(&upload_source,lsz);
       if(!lin || !src){ lin_rel(lin,bps); if(!direct) upload_release(&upload_source,src); static int said; if(said<4){ said++; LOG("gpu: out of memory uploading texture %ux%ux%u (%llu MB): skipped\n",t->w,t->h,t->d,(unsigned long long)(lsz>>20)); } off+= t->bl? lsz : (u64)t->pitch*th; continue; }
       upload_stage=plat_ns(); if(!direct){ if(lsz>=BP_MIN) gmem_read_par(t->gva+off,src,lsz); else gmem_read(t->gva+off,src,lsz); } upload_read_ns+=plat_ns()-upload_stage;
-      if(t->target==GL_TEXTURE_3D && t->zero3d){ for(u64 k=0;k<lsz;k++) if(src[k]){ t->zero3d=0; break; }
+      if(t->target==GL_TEXTURE_3D && t->zero3d){ if(mem_nonzero(src,lsz)) t->zero3d=0;
+        /* nothing in memory yet: an empty 3D texture isn't bound (zero3d), so its zeros aren't unpacked and sent (Prime 4
+           loads six such volumes of 75-150 MB at once when an area starts, which kept the GL thread busy for the frames
+           after). It is cleared on the GPU instead, so it matches memory when bricks arrive and only those are uploaded
+           (slab_poll). Compressed formats can't be cleared: they upload as before. SWR_UPLOAD_ZERO3D=1: upload them too */
+        static int up0=-1; static PFNGLCLEARTEXIMAGEPROC p_z3; if(up0<0){ up0=getenv("SWR_UPLOAD_ZERO3D")!=NULL; p_z3=(PFNGLCLEARTEXIMAGEPROC)backend_gl_proc("glClearTexImage"); }
+        if(t->zero3d && p_z3 && !f->compressed && !f->astc && !f->dec && t->levels==1 && !up0){
+          p_z3(t->id,0,f->fmt,f->type,NULL); st_zero3d_skip++; st_zero3d_bytes+=lsz;
+          { static int said; if(said<8){ said++; LOG("gpu: 3D texture %ux%ux%u at %llx (%llu MB) is empty in memory: cleared on the GPU instead of uploaded\n",t->w,t->h,t->d,(unsigned long long)t->gva,(unsigned long long)(lsz>>20)); } }
+          lin_rel(lin,bps); if(!direct) upload_release(&upload_source,src); off+= t->bl? lsz : (u64)t->pitch*th; continue; }
         if(!t->zero3d && was_zero3d){ static int said; if(said<16){ said++; LOG("gpu: 3D texture %ux%ux%u at %llx got its data in memory (frame %u)\n",t->w,t->h,t->d,(unsigned long long)t->gva,g_frame); } } }
       upload_stage=plat_ns();
       if(t->bl){ u32 lbd=t->bd; while(lbd>0 && ld<=(1u<<(lbd-1))) lbd--;   /* 3D: block depth (LUTs) */
@@ -496,18 +523,19 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
       else { for(u32 y=0;y<th;y++) memcpy(lin+(u64)y*rowb,src+(u64)y*t->pitch,rowb); }
       upload_unpack_ns+=plat_ns()-upload_stage; upload_stage=plat_ns();
       const u8* up=lin; u8* dec=NULL;
-      if((f->astc||f->dec) && !(dec=upload_buffer(&upload_decoded,(u64)lw*lh*4+64))){ upload_release(&upload_linear,lin); if(!direct) upload_release(&upload_source,src); off+= t->bl? lsz : (u64)t->pitch*th; continue; }
+      /* ld is 1 unless this is a 3D texture: every slice is decoded and uploaded, not only the first (the rest used to come from past the end of the buffer, so the fog noise of the Ice Belt lake was garbage) */
+      if((f->astc||f->dec) && !(dec=upload_buffer(&upload_decoded,(u64)lw*lh*ld*4+64))){ upload_release(&upload_linear,lin); if(!direct) upload_release(&upload_source,src); off+= t->bl? lsz : (u64)t->pitch*th; continue; }
       if((f->astc && t->target==GL_TEXTURE_2D && layers==1 && l+1<t->levels && a_async==(int)l && (u64)lw*lh>128u*128u && aj_on()) || (int)l<a_arr){
         aj_push(t,l,layer,lw,lh,f->bw,f->bh,lin,(size_t)rowb*th); if(!a_arr) a_async++;
         upload_release(&upload_decoded,dec); upload_release(&upload_linear,lin); if(!direct) upload_release(&upload_source,src); off+= t->bl? lsz : (u64)t->pitch*th; continue; }
-      if(f->astc){ astc_decode_par(lin,lw,lh,f->bw,f->bh,dec); up=dec; }
-      else if(f->dec){ u32* o=(u32*)dec;
-        if(f->dec<10){ swr_bc_decode(f->dec,lin,lw,lh,o); }
-        else { const u16* q=(const u16*)lin; for(u32 y=0;y<lh;y++) for(u32 x=0;x<lw;x++){ u32 v=q[(size_t)y*(rowb/2)+x], rr,gg,bb,aa;
+      if(f->astc){ for(u32 z=0;z<ld;z++) astc_decode_par(lin+(u64)z*rowb*th,lw,lh,f->bw,f->bh,dec+(u64)z*lw*lh*4); up=dec; }
+      else if(f->dec){ for(u32 z=0;z<ld;z++){ u32* o=(u32*)dec+(u64)z*lw*lh; const u8* sl=lin+(u64)z*rowb*th;
+        if(f->dec<10){ swr_bc_decode(f->dec,sl,lw,lh,o); }
+        else { const u16* q=(const u16*)sl; for(u32 y=0;y<lh;y++) for(u32 x=0;x<lw;x++){ u32 v=q[(size_t)y*(rowb/2)+x], rr,gg,bb,aa;
             if(f->dec==10){ rr=(v&15)*17; gg=((v>>4)&15)*17; bb=((v>>8)&15)*17; aa=((v>>12)&15)*17; }
             else if(f->dec==11){ rr=(v&31)*255/31; gg=((v>>5)&31)*255/31; bb=((v>>10)&31)*255/31; aa=(v>>15)? 255 : 0; }
             else { rr=(v&31)*255/31; gg=((v>>5)&63)*255/63; bb=((v>>11)&31)*255/31; aa=255; }
-            o[(size_t)y*lw+x]=rr|(gg<<8)|(bb<<16)|(aa<<24); } }
+            o[(size_t)y*lw+x]=rr|(gg<<8)|(bb<<16)|(aa<<24); } } }
         up=dec; }
       upload_decode_ns+=plat_ns()-upload_stage;
       { static int dmp=-1, nd; if(dmp<0) dmp=getenv("SWR_DUMP_TEX")!=NULL;
@@ -619,7 +647,8 @@ static Tex* tex_find_rt(u64 gva){ Tex* b=NULL; for(Tex* t=texh[hkey(gva)];t;t=t-
 static PFNGLCOPYIMAGESUBDATAPROC p_cis; static u64 st_rt_crop;
 
 static Tex* rt_crop(Tex* rt, u32 w, u32 h){
-  if(!p_cis || getenv("SWR_NO_RTCROP")) return rt;
+  static int nocrop=-1; if(nocrop<0) nocrop=getenv("SWR_NO_RTCROP")!=NULL;
+  if(!p_cis || nocrop) return rt;
   Tex* c=rt->crop;
   if(c && (c->w!=w || c->h!=h)){ glDeleteTextures(1,&c->id); if(c->view) glDeleteTextures(1,&c->view); free(c); c=rt->crop=NULL; }
   if(!c){ g_tmap_gen++; c=calloc(1,sizeof *c); c->gva=rt->gva; c->w=w; c->h=h; c->d=1; c->levels=1; c->target=GL_TEXTURE_2D; c->f=rt->f; c->fkey=rt->fkey; c->is_rt=1; c->bl=rt->bl; c->bh=rt->bh;
@@ -711,6 +740,8 @@ static Tex* vol_from_slices(Tex* rt0, u64 gva, u32 w, u32 h, u32 d, GlFmt f, u32
   c->last_used=g_frame; return c; }
 
 static int getenv_cached_nomip(void){ static int v=-1; if(v<0) v=getenv("SWR_NO_RT_MIPS")!=NULL; return v; }
+static int getenv_cached_coherence(void){ static int v=-1; if(v<0) v=getenv("SWR_TEXTURE_COHERENCE_TEST")!=NULL; return v; }
+static int getenv_cached_depthregs(void){ static int v=-1; if(v<0) v=getenv("SWR_DEPTH_REGS")!=NULL; return v; }
 
 /* the render target holding face/layer y of a level: its own RT, or layer y of the level's RT drawn with all layers
    at once (its vol, current when it was the last thing written there). Metroid Prime 4 blends two reflection probes
@@ -743,7 +774,8 @@ static Tex* layered_from_rts(Tex* rt0, u64 gva, u32 w, u32 h, u32 d, u32 levels,
       u32 gobpx= rt0->f.bpp? 64u/rt0->f.bpp : 16u; if(!gobpx) gobpx=1;
       if(r && r->target==GL_TEXTURE_2D && (r->w==lw || (l>0 && r->w>=lw && (r->w<lw*2 || r->w<=gobpx))) && (r->h==lh || (l>0 && r->h>=lh && r->h<lh*2)) && r->f.ifmt==rt0->f.ifmt){ sig=(sig^(r->wgen+y*31+l*977+(ly>=0? 0x5000u : 0u)))*16777619u; sig=(sig^(u32)(uintptr_t)r)*16777619u; if(ly>=0) anyvol=1; } else all=0; }
     if(!all) break; maxl=(int)l; }
-  if(getenv("SWR_LAYDBG")){ static int n; if(n<3){ n++; LOG("laydbg gva=%llx lsz=%llx bh=%u levels=%u maxl=%d\n",(unsigned long long)gva,(unsigned long long)lsz,bh,levels,maxl);
+  static int laydbg=-1; if(laydbg<0) laydbg=getenv("SWR_LAYDBG")!=NULL;
+  if(laydbg){ static int n; if(n<3){ n++; LOG("laydbg gva=%llx lsz=%llx bh=%u levels=%u maxl=%d\n",(unsigned long long)gva,(unsigned long long)lsz,bh,levels,maxl);
       for(u32 l=0;l<levels;l++) for(u32 y=0;y<d;y++){ u64 a=gva+(u64)y*lsz+loff[l]; Tex* r=tex_find_rt(a); LOG("  l%u c%u %llx -> %s %ux%u\n",l,y,(unsigned long long)a,r?"rt":"-",r?r->w:0,r?r->h:0); }
       for(int k=0;k<TEXH;k++) for(Tex* r=texh[k];r;r=r->next) if(r->is_rt && r->w<=64 && r->h<=64) LOG("  RT %llx %ux%u\n",(unsigned long long)r->gva,r->w,r->h); } }
   if(maxl<0) return NULL;   /* missing faces -> normal path */
@@ -1004,7 +1036,8 @@ static Tex* tex_from_tic_(u32* tic){
   if(rt && !f.compressed && !f.astc && rt->w>=w && rt->h>=h){ rt->last_used=g_frame; if(rt->w==w && rt->h==h) return rt; u64 z0=plat_ns(); Tex* cr=rt_crop(rt,w,h); st_tb_crop+=plat_ns()-z0; return cr; }   /* smaller view -> just that region */
   GLenum target=tex_target(type,d);
   if(target==GL_TEXTURE_CUBE_MAP && d!=6) target=GL_TEXTURE_2D_ARRAY;
-  if(f.astc && levels>1 && (g_has_astc || getenv("SWR_ASTC_SYNC"))) levels=1;   /* the CPU path keeps the mips (background decode) */
+  static int astc_sync=-1; if(astc_sync<0) astc_sync=getenv("SWR_ASTC_SYNC")!=NULL;
+  if(f.astc && levels>1 && (g_has_astc || astc_sync)) levels=1;   /* the CPU path keeps the mips (background decode) */
   for(Tex* t=texh[hkey(gva)];t;t=t->next){
     if(t->gva==gva && t->w==w && t->h==h && t->d==d && t->fkey==fkey && t->target==target && !t->is_rt){
       t->last_used=g_frame;
@@ -1012,7 +1045,7 @@ static Tex* tex_from_tic_(u32* tic){
       u64 vg=video_surface_generation(gmem_ptr(gva,1),t->size);
       if(vg){ if(vg!=t->video_gen){ tex_upload(t); t->video_gen=vg; t->frame_checked=g_frame; t->stable=0; } return t; }
       /* Diagnostic mode for gameplay: check CPU textures every frame without polling backoff. */
-      if(getenv("SWR_TEXTURE_COHERENCE_TEST")){ if(t->frame_checked!=g_frame){ t->frame_checked=g_frame; u64 hh=mem_hash(gva,t->size); if(hh!=t->hash){ t->hash=hh; tex_upload(t); } } return t; }
+      if(getenv_cached_coherence()){ if(t->frame_checked!=g_frame){ t->frame_checked=g_frame; u64 hh=mem_hash(gva,t->size); if(hh!=t->hash){ t->hash=hh; tex_upload(t); } } return t; }
       if(t->slh){ if(t->frame_checked!=g_frame){ t->frame_checked=g_frame; slab_poll(t, tex_dma_dirty(&t->dgen,gva,t->size)? t->nsl : (t->nsl+15)/16); } return t; }
       if(t->frame_checked!=g_frame && tex_dma_dirty(&t->dgen,gva,t->size)){
         t->frame_checked=g_frame; u64 hq=plat_ns(); u64 hh=mem_hash(gva,t->size); st_tchk_ns+=plat_ns()-hq;
@@ -1079,7 +1112,8 @@ static GLuint sampler_get(const u32* tsc){
 extern int g_glsl_version;
 struct WJob;
 typedef struct Sh { u64 hash; u32 key2; int stage; GLuint gl; ShaderInfo si; struct Sh* next; int failed; char* src;
-  GLuint sp; GLint uloc; int sps; struct WJob* sj; u32 clen; u64 qh; float lu[4]; int lu_ok; u64 skey; int xfb; struct WJob* sj_up; } Sh;   /* sp: this shader's own separable program */
+  GLuint sp; GLint uloc; int sps; struct WJob* sj; u32 clen; u64 qh; float lu[4]; int lu_ok; u64 skey; int xfb; struct WJob* sj_up;
+  u32 ia_req; u32 ia_last[64]; int ia_n; GLuint ia_sp; } Sh;   /* ia_req: the instanced attributes it was translated for, ia_last: the swr_iap last set on ia_sp (shader.h) */   /* sp: this shader's own separable program */
 static Sh* shh[1024];
 /* per-address cache. shader_hash walks the whole program (~50us per stage per draw on big shaders),
    within a submit a quick hash of the same range is enough */
@@ -1089,7 +1123,9 @@ static int g_sh_bind; static u32* g_last_r3d;
 static int sh_cb_read(u32 idx, u32 off, u32* out);
 static void sh_dump_cbs(u64 h);
 static u64 shader_hash_ns,shader_translate_ns,shader_reuse_ns,shader_uniform_ns;
+static u64 g_sh_tex_ns, g_sh_glw_ns;   /* in the draw's shader lookup: textures loaded to key a pixel shader, GL thread waits (slow-frame report) */
 static u32 g_fs_rtk, g_fs_rtm, g_fs_rts;   /* FS integer output key */
+static u32 g_vs_iak;   /* VS key: the draw's instanced attributes (shader.h swr_ia_mask), set around the vertex shader's shader_get */
 static void aw_write(const char* path, const void* d, size_t n, int append);
 
 /* common epilogue stuff: alpha test for FS, Y flip for VS */
@@ -1106,6 +1142,8 @@ static void aw_write(const char* path, const void* d, size_t n, int append);
 typedef struct {u32 idx,off,value;} TransDep;
 typedef struct Translated {u64 key;ShaderInfo si;char*src;u32 ndep;TransDep dep[128];struct Translated*next;} Translated;
 static Translated* translated[512];static u32 translated_count,translated_hits;
+/* the store of shaders extracted from the game files (shader_extract.inc) */
+extern int g_xs; static u32 g_xs_loaded; static void xs_open(void); static Translated* xs_lookup(u64 key); static void xs_store(u64 key,const ShaderInfo* si,const char* src);
 static TransDep trans_dep[128];static u32 trans_ndep;static int trans_overflow;
 static int trans_cb_read(u32 idx,u32 off,u32*out){
   int ok=sh_cb_read(idx,off,out);/* Record failed reads too: their availability can change. */
@@ -1115,12 +1153,15 @@ static int trans_cb_read(u32 idx,u32 off,u32*out){
 }
 static void translated_put(Translated*t){u32 b=(u32)(t->key^(t->key>>32))&511;t->next=translated[b];translated[b]=t;translated_count++;}
 static void translated_load(void){
+  xs_open(); if(g_xs) return;   /* extracting: every shader is translated and stored, none taken from this cache */
   FILE*f=fopen(TRANSLATED_PATH,"rb");if(!f)return;
   for(;;){u32 hd[5];u64 key;if(fread(hd,sizeof hd,1,f)!=1)break;
     if(hd[0]!=0x544c4753||hd[1]!=TR_VERSION||hd[2]!=sizeof(ShaderInfo)||hd[3]>(8u<<20)||hd[4]>128||fread(&key,8,1,f)!=1)break;
     Translated*t=calloc(1,sizeof*t);t->key=key;t->ndep=hd[4];t->src=malloc((size_t)hd[3]+1);
     if(fread(&t->si,sizeof t->si,1,f)!=1||fread(t->dep,sizeof(TransDep),t->ndep,f)!=t->ndep||fread(t->src,1,hd[3],f)!=hd[3]){free(t->src);free(t);break;}
-    t->src[hd[3]]=0;translated_put(t);
+    t->src[hd[3]]=0;
+    if(shader_glsl_stale(t->src)){free(t->src);free(t);continue;}   /* translated again by the current translator */
+    translated_put(t);
   }fclose(f);if(translated_count)LOG("shaders: %u translated stages loaded before starting the game\n",translated_count);
 }
 static u64 translated_key(u64 hash,int stage,u32 key2,const ShaderInfo*input){
@@ -1133,10 +1174,15 @@ static Translated*translated_get(u64 key){
   for(Translated*t=translated[(u32)(key^(key>>32))&511];t;t=t->next)if(t->key==key){
     int ok=1;for(u32 i=0;i<t->ndep;i++){u32 v;if(!sh_cb_read(t->dep[i].idx,t->dep[i].off,&v)||v!=t->dep[i].value){ok=0;break;}}
     if(ok){translated_hits++;return t;}
-  }return NULL;
+  }
+  {Translated*t=xs_lookup(key);   /* extracted from the game files: read on first use */
+   if(t){int ok=1;for(u32 i=0;i<t->ndep;i++){u32 v;if(!sh_cb_read(t->dep[i].idx,t->dep[i].off,&v)||v!=t->dep[i].value){ok=0;break;}} if(ok){translated_hits++;return t;}}}
+  return NULL;
 }
 static void translated_save(u64 key,const ShaderInfo*si,const char*src){
-  if(!src||trans_overflow)return;u32 n=(u32)strlen(src);Translated*t=calloc(1,sizeof*t);t->key=key;t->si=*si;t->src=malloc((size_t)n+1);memcpy(t->src,src,(size_t)n+1);t->ndep=trans_ndep;memcpy(t->dep,trans_dep,t->ndep*sizeof(TransDep));translated_put(t);
+  if(!src||trans_overflow)return;
+  if(g_xs){xs_store(key,si,src);return;}   /* extracting: into the store, not kept in memory */
+  u32 n=(u32)strlen(src);Translated*t=calloc(1,sizeof*t);t->key=key;t->si=*si;t->src=malloc((size_t)n+1);memcpy(t->src,src,(size_t)n+1);t->ndep=trans_ndep;memcpy(t->dep,trans_dep,t->ndep*sizeof(TransDep));translated_put(t);
   u32 hd[5]={0x544c4753,TR_VERSION,sizeof(ShaderInfo),n,t->ndep};size_t bytes=sizeof hd+8+sizeof *si+t->ndep*sizeof(TransDep)+n;u8*d=malloc(bytes),*q=d;
   memcpy(q,hd,sizeof hd);q+=sizeof hd;memcpy(q,&key,8);q+=8;memcpy(q,si,sizeof *si);q+=sizeof *si;memcpy(q,t->dep,t->ndep*sizeof(TransDep));q+=t->ndep*sizeof(TransDep);memcpy(q,src,n);
   aw_write(TRANSLATED_PATH,d,bytes,1);free(d);
@@ -1189,9 +1235,24 @@ static char* sh_post(char* src, int stage){
       *o=0; free(src); src=out; } }
   return src; }
 
+/* Vertex shaders drawn with instanced attributes (shader.h): the variant the draw needs, remembered in the shader cache
+   (shader_cache/vs_instanced.bin) so the pre-build from GPU memory builds it too next time, before the first draw */
+typedef struct { u64 h; u32 ai, as, iak; } IaHint;
+static int g_pcache;
+static IaHint g_iah[4096]; static int g_iah_n, g_iah_loaded;
+static void ia_hints_load(void){ if(g_iah_loaded) return; g_iah_loaded=1;
+  FILE* f=fopen("shader_cache/vs_instanced.bin","rb"); if(!f) return;
+  IaHint e; while(g_iah_n<4096 && fread(&e,sizeof e,1,f)==1) if(e.iak) g_iah[g_iah_n++]=e;
+  fclose(f); if(g_iah_n) LOG("shaders: %d instanced vertex shader variants known from earlier runs (built ahead)\n",g_iah_n); }
+static void ia_hint_add(u64 h, u32 ai, u32 as, u32 iak){
+  if(g_pcache<=0) return; ia_hints_load();
+  for(int i=0;i<g_iah_n;i++) if(g_iah[i].h==h && g_iah[i].ai==ai && g_iah[i].as==as && g_iah[i].iak==iak) return;
+  if(g_iah_n>=4096) return; IaHint e={h,ai,as,iak}; g_iah[g_iah_n++]=e;
+  FILE* f=fopen("shader_cache/vs_instanced.bin","ab"); if(f){ fwrite(&e,sizeof e,1,f); fclose(f); } }
+static u32 vs_key2(u32 ai, u32 as, u32 iak){ return ai^(as*31)^(iak? iak*0x85EBCA6Bu^0x1A000000u : 0u); }
 static Sh* shader_get(u64 gva_code, int stage, u32 attr_int, u32 attr_sint){
   st_shaders++; g_sh_bind= stage==ST_VS? 0 : stage==ST_GS? 3 : 4; g_shader_cb_read=sh_cb_read; /* BRX table is only used to mark targets, length doesn't change */
-  u32 key2= stage==ST_VS? (attr_int^(attr_sint*31)) : (attr_int*0x9E3779B1u ^ attr_sint*0x85EBCA6Bu ^ g_fs_rtk);
+  u32 key2= stage==ST_VS? vs_key2(attr_int,attr_sint,g_vs_iak) : (attr_int*0x9E3779B1u ^ attr_sint*0x85EBCA6Bu ^ g_fs_rtk);
   ShA* ca=&sha[(u32)((gva_code>>6)^(gva_code>>18)^((u64)key2*0x9E3779B1u)^((u32)stage<<11))&4095];
   if(ca->s && ca->gva==gva_code && ca->stage==stage && ca->key2==key2){
     if(ca->epoch==g_submit_epoch){ st_sh_fast++; return ca->s; }
@@ -1203,7 +1264,8 @@ static Sh* shader_get(u64 gva_code, int stage, u32 attr_int, u32 attr_sint){
   u64 hash_start=plat_ns();u32 len; u64 h=shader_hash(code,0x10000,&len);shader_hash_ns+=plat_ns()-hash_start;
   for(Sh* s=shh[h&1023];s;s=s->next) if(s->hash==h && s->stage==stage && s->key2==key2){
     ca->gva=gva_code; ca->key2=key2; ca->stage=stage; ca->epoch=g_submit_epoch; ca->s=s; free(tmp); return s; }
-  Sh* s=calloc(1,sizeof *s); s->hash=h; s->stage=stage; s->key2=key2; st_sh_new++;
+  Sh* s=calloc(1,sizeof *s); s->hash=h; s->stage=stage; s->key2=key2; s->ia_req= stage==ST_VS? g_vs_iak : 0; st_sh_new++;
+  if(s->ia_req) ia_hint_add(h,attr_int,attr_sint,s->ia_req);
   s->clen=len; s->qh=fast_hash(code,len,0);
   ca->gva=gva_code; ca->key2=key2; ca->stage=stage; ca->epoch=g_submit_epoch; ca->s=s;
   if(stage==ST_FS){ s->si.tex_int_mask=attr_int; s->si.tex_sint_mask=attr_sint; s->si.rt_int_mask=g_fs_rtm; s->si.rt_sint_mask=g_fs_rts; }
@@ -1212,7 +1274,7 @@ static Sh* shader_get(u64 gva_code, int stage, u32 attr_int, u32 attr_sint){
   char*src=NULL;trans_ndep=0;trans_overflow=0;
   if(cached && cached->si.unsupported) cached=NULL;   /* translated before the translator could: try again */
   if(cached){s->si=cached->si;src=malloc(strlen(cached->src)+1);strcpy(src,cached->src);}
-  else {g_shader_cb_read=trans_cb_read;src=shader_to_glsl(code,0x10000,stage,&s->si);g_shader_cb_read=sh_cb_read;}
+  else {g_shader_cb_read=trans_cb_read;g_vs_ia_req= stage==ST_VS? g_vs_iak : 0;src=shader_to_glsl(code,0x10000,stage,&s->si);g_vs_ia_req=0;g_shader_cb_read=sh_cb_read;}
   if(cached)shader_reuse_ns+=plat_ns()-trans_start;else shader_translate_ns+=plat_ns()-trans_start;
   /* dump shaders with indirect branches (code + cbufs) for offline analysis */
   { extern int g_opt_diag; if(g_opt_diag && src && strstr(src,"uint t_ = uint(")){ static int nb; if(nb<24){ nb++; plat_mkdir("captures"); plat_mkdir("captures/failed"); char fp[200];
@@ -1304,7 +1366,7 @@ static void pack_add(u64 key, Sh* vs, Sh* fs);
 static void pack_add_sh(u64 key, Sh* s);
 
 static int sh_start(Sh* s){ if(s->gl) return 1; if(s->failed || !s->src) return 0;
-  s->gl=glCreateShader(s->stage==ST_VS? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER); const char* src=s->src; glShaderSource(s->gl,1,&src,NULL); glCompileShader(s->gl); return 1; }
+  s->gl=glCreateShader(s->stage==ST_VS? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER); const char* src=s->src; sh_source(s->gl,src); glCompileShader(s->gl); return 1; }
 static GLuint prog_finish(Sh* vs, Sh* fs, GLuint p);
 static u64 prog_key(Sh* vs, Sh* fs);
 static int prog_cached(Sh* vs, Sh* fs);
@@ -1371,7 +1433,7 @@ static void shader_worker(void* arg){ plat_diag_role("shader-worker");
     u64 tc0=plat_ns();
     if(j->try_bin){GLuint p=binary_load(j->bin_path,j->sep);if(p){glFinish();j->prog=p;__atomic_store_n(&j->state,1,__ATOMIC_RELEASE);continue;}}
     GLuint a=glCreateShader(j->sep? j->stype : GL_VERTEX_SHADER), b= j->sep? 0 : glCreateShader(GL_FRAGMENT_SHADER);
-    const char* s1=j->vs; const char* s2=j->fs; glShaderSource(a,1,&s1,NULL); glCompileShader(a); if(b){ glShaderSource(b,1,&s2,NULL); glCompileShader(b); }
+    const char* s1=j->vs; const char* s2=j->fs; sh_source(a,s1); glCompileShader(a); if(b){ sh_source(b,s2); glCompileShader(b); }
     GLuint p=glCreateProgram(); glAttachShader(p,a); if(b) glAttachShader(p,b);
     if(j->sep) p_glProgramParameteri(p,0x8258 /* GL_PROGRAM_SEPARABLE */,GL_TRUE);
     if(g_pcache>0) p_glProgramParameteri(p,GL_PROGRAM_BINARY_RETRIEVABLE_HINT,GL_TRUE);
@@ -1453,7 +1515,7 @@ static int sh_sep_ready(Sh* s){
   if(g_worker==1 && !g_sync_draws && wr_push(&wq_hi,j)){ s->sj=j; s->sps=1; return 0; }
   /* no compile thread, do it inline */
   u64 inline_start=plat_ns();
-  GLuint a=glCreateShader(j->stype); const char* s1=s->src; glShaderSource(a,1,&s1,NULL); glCompileShader(a);
+  GLuint a=glCreateShader(j->stype); const char* s1=s->src; sh_source(a,s1); glCompileShader(a);
   GLuint p=glCreateProgram(); glAttachShader(p,a); p_glProgramParameteri(p,0x8258,GL_TRUE); if(g_pcache>0) p_glProgramParameteri(p,GL_PROGRAM_BINARY_RETRIEVABLE_HINT,GL_TRUE);
   glLinkProgram(p); glDeleteShader(a); GLint ok=0; glGetProgramiv(p,GL_LINK_STATUS,&ok);
   if(!ok){ glGetProgramInfoLog(p,sizeof j->log,NULL,j->log); WARN("shader %016llx failed to compile: %s\n",(unsigned long long)s->hash,j->log); glDeleteProgram(p); p=0; }
@@ -1523,7 +1585,8 @@ static Tex* rt_texture(u64 gva, u32 w, u32 h, u32 fmt, u32 tile, int depth){
   Tex* rv=NULL;
   for(Tex* t=texh[hkey(gva)];t;t=t->next) if(t->gva==~0ull && t->alias==gva && t->is_rt && t->w==w && t->h==h && t->fkey==fkey && !rv) rv=t;
   for(Tex* t=texh[hkey(gva)];t;t=t->next) if(t->gva==gva && t->is_rt){ t->gva=~0ull; t->alias=gva; g_tmap_gen++; }
-  if(rv && !getenv("SWR_NO_RT_ALIAS")){ rv->gva=gva; rv->alias=0; rv->last_used=g_frame; rv->hash=rt_sig(gva); rv->frame_checked=g_frame; return rv; }
+  static int noalias=-1; if(noalias<0) noalias=getenv("SWR_NO_RT_ALIAS")!=NULL;
+  if(rv && !noalias){ rv->gva=gva; rv->alias=0; rv->last_used=g_frame; rv->hash=rt_sig(gva); rv->frame_checked=g_frame; return rv; }
   Tex* t=tex_create(gva,w,h,1,1,GL_TEXTURE_2D,f,fkey,!((tile>>12)&1),(tile>>4)&15,(tile>>8)&15,0,1);
   glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
   /* seed from memory in case the CPU wrote it */
@@ -1575,7 +1638,9 @@ static void bind_framebuffer(GpuChannel* ch){
   g_nrt=n;
   g_zt=NULL;
   if(r[0x54E]){ u64 za=((u64)r[0x3F8]<<32)|r[0x3F9]; u32 zw=r[0x48A], zh=r[0x48B];
-    if(za && zw && zh) g_zt=rt_texture(za,zw,zh,r[0x3FA],r[0x3FB],1); }
+    /* the 2D engine's copy of a depth-stencil (dsa_copy) can come back as the depth target: Prime 4's Control Beam tests against
+       such a copy of the scene's depth. A render target made for that address would be empty, and the whole beam failed its depth test */
+    if(za && zw && zh){ Tex* da=dsa_find(za); g_zt= da && da->f.depth && da->w==zw && da->h==zh? da : rt_texture(za,zw,zh,r[0x3FA],r[0x3FB],1); } }
   if(anylay && g_zt){ g_zt=NULL; static int said; if(!said){ said=1; LOG("gpu: layered draw with depth: drawn without depth\n"); } }
   if(g_zt){ g_zt->wgen++; g_zt->wtick=++g_wtick; }
   GLenum att= g_zt? (g_zt->f.fmt==GL_DEPTH_STENCIL? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT) : GL_DEPTH_STENCIL_ATTACHMENT;
@@ -1728,17 +1793,41 @@ static int rt_flush_async(Tex* t, u64 gva){
   static int said; if(!said){ said=1; LOG("gpu: small render target readbacks are asynchronous (%ux%u at %llx)\n",w,h,(unsigned long long)gva); }
   return 1; }
 
+u32 g_dma_rect[5];   /* x bytes, y, width bytes (0 = no rectangle), lines, surface width bytes: set by dma_method */
 /* A depth-stencil target a DMA copy reads: Prime 4's scan visor copies the depth-stencil around the reticle to memory
    (DMA block-linear -> linear, 120x100 pixels) and the CPU picks the target under the reticle from its stencil value.
    Only colour targets were written back, so the CPU read memory the GPU never filled, saw no target and the scan never
    started. Read back as the hardware lays it out: Z24S8 (0x14) depth<<8|stencil as GL packs it, S8Z24 (0x16) stencil
-   in the top byte, ZF32_X24S8 8 bytes. SWR_NO_DEPTH_READBACK=1: off */
+   in the top byte, ZF32_X24S8 8 bytes. SWR_NO_DEPTH_READBACK=1: off
+   Reading the whole target took 8-12 ms a frame for those 120x100 pixels (MEASURED 2026-11-09, intro, 1280x720): only the
+   part the copy reads comes back now. SWR_DEPTH_READBACK_WHOLE=1: the whole target again */
 static void rt_flush_depth(Tex* t, u64 gva){
   static int off=-1; if(off<0) off=getenv("SWR_NO_DEPTH_READBACK")!=NULL; if(off || g_gles) return;
   u32 w=t->w, h=t->h, bp=t->f.bpp; if(t->f.fmt!=GL_DEPTH_STENCIL || (bp!=4 && bp!=8) || t->target!=GL_TEXTURE_2D || t->vol) return;
-  u64 t0=plat_ns(); u8* px=malloc((size_t)w*h*bp); if(!px) return;
+  static int whole=-1; if(whole<0) whole=getenv("SWR_DEPTH_READBACK_WHOLE")!=NULL;
+  u32 rx=g_dma_rect[0]/bp, ry=g_dma_rect[1], rw=g_dma_rect[2]/bp, rh=g_dma_rect[3];
+  int sub= !whole && t->bl && g_dma_rect[2] && g_dma_rect[4]==w*bp && !(g_dma_rect[0]%bp) && !(g_dma_rect[2]%bp) && rw && rh && rx+rw<=w && ry+rh<=h;
+  u64 t0=plat_ns(); u8* px=malloc(sub? (size_t)rw*rh*bp : (size_t)w*h*bp); if(!px) return;
   GLuint tmp=0;
-  if(g_scale!=1.0f){ glGenTextures(1,&tmp); glBindTexture(GL_TEXTURE_2D,tmp); glTexStorage2D(GL_TEXTURE_2D,1,t->f.ifmt,w,h);
+  /* scaled resolution, part of the target: read that part straight from the scaled depth-stencil and take the nearest
+     pixel for each one the game reads. The scaled-down depth-stencil blit before the read took 600-770 ms a copy on
+     NVIDIA (MEASURED 2026-11-09, resolution=2, scan visor: 1.5 FPS); the read alone is a few ms */
+  if(sub && g_scale!=1.0f){
+    u32 sw=SC(w), sh=SC(h), x0=(u32)(rx*g_scale), y0=(u32)(ry*g_scale), x1=SC(rx+rw), y1=SC(ry+rh);
+    if(x1>sw) x1=sw; if(y1>sh) y1=sh; if(x0>=x1) x0= x1? x1-1 : 0; if(y0>=y1) y0= y1? y1-1 : 0;
+    u32 bw=x1-x0, bh=y1-y0; u8* big=malloc((size_t)bw*bh*bp); if(!big){ free(px); return; }
+    glPixelStorei(GL_PACK_ALIGNMENT,1); glPixelStorei(GL_PACK_ROW_LENGTH,0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER,g_rfbo); glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,0,0);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_TEXTURE_2D,t->id,0);
+    glReadBuffer(GL_NONE); glReadPixels((GLint)x0,(GLint)y0,(GLsizei)bw,(GLsizei)bh,GL_DEPTH_STENCIL,t->f.type,big); glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_TEXTURE_2D,0,0);
+    glBindFramebuffer(GL_FRAMEBUFFER,g_fbo); state_dirty();
+    for(u32 y=0;y<rh;y++){ u32 sy=(u32)((ry+y+0.5f)*g_scale); sy= sy<y0? 0 : sy-y0; if(sy>=bh) sy=bh-1;
+      for(u32 x=0;x<rw;x++){ u32 sx=(u32)((rx+x+0.5f)*g_scale); sx= sx<x0? 0 : sx-x0; if(sx>=bw) sx=bw-1;
+        memcpy(px+((size_t)y*rw+x)*bp,big+((size_t)sy*bw+sx)*bp,bp); } }
+    free(big);
+  }
+  else if(g_scale!=1.0f){ glGenTextures(1,&tmp); glBindTexture(GL_TEXTURE_2D,tmp); glTexStorage2D(GL_TEXTURE_2D,1,t->f.ifmt,w,h);
     glBindFramebuffer(GL_READ_FRAMEBUFFER,g_rfbo); glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,0,0);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_TEXTURE_2D,t->id,0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER,g_dfbo); glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,0,0);
@@ -1747,13 +1836,19 @@ static void rt_flush_depth(Tex* t, u64 gva){
     glBlitFramebuffer(0,0,(GLint)SC(w),(GLint)SC(h),0,0,(GLint)w,(GLint)h,GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT,GL_NEAREST);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_TEXTURE_2D,0,0); glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_TEXTURE_2D,0,0); }
   glPixelStorei(GL_PACK_ALIGNMENT,1); glPixelStorei(GL_PACK_ROW_LENGTH,0);
-  glBindTexture(GL_TEXTURE_2D,tmp? tmp : t->id); glGetTexImage(GL_TEXTURE_2D,0,GL_DEPTH_STENCIL,t->f.type,px);
+  if(sub && g_scale!=1.0f){}   /* read above */
+  else if(sub){ glBindFramebuffer(GL_READ_FRAMEBUFFER,g_rfbo); glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,0,0);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_TEXTURE_2D,tmp? tmp : t->id,0);
+    glReadBuffer(GL_NONE); glReadPixels((GLint)rx,(GLint)ry,(GLsizei)rw,(GLsizei)rh,GL_DEPTH_STENCIL,t->f.type,px); glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_TEXTURE_2D,0,0); }
+  else { glBindTexture(GL_TEXTURE_2D,tmp? tmp : t->id); glGetTexImage(GL_TEXTURE_2D,0,GL_DEPTH_STENCIL,t->f.type,px); }
   glBindFramebuffer(GL_FRAMEBUFFER,g_fbo); if(tmp) glDeleteTextures(1,&tmp); state_dirty();
-  if((t->fkey&0xFF)==0x16 && bp==4){ u32* q=(u32*)px; for(size_t i=0;i<(size_t)w*h;i++) q[i]=(q[i]>>8)|(q[i]<<24); }
+  if((t->fkey&0xFF)==0x16 && bp==4){ u32* q=(u32*)px; size_t np= sub? (size_t)rw*rh : (size_t)w*h; for(size_t i=0;i<np;i++) q[i]=(q[i]>>8)|(q[i]<<24); }
   u64 sz= t->bl? bl_level_size(w,h,1,&t->f,t->bh,0,0,NULL) : (u64)w*h*bp; u8* dst=gmem_ptr(gva,sz);
-  if(dst){ if(t->bl) swizzle(dst,px,w*bp,w*bp,h,t->bh); else memcpy(dst,px,(size_t)w*h*bp); }
+  if(dst){ if(sub){ for(u32 y=0;y<rh;y++) for(u32 x=0;x<rw;x++){ u64 o=bl_offset((rx+x)*bp,ry+y,0,w*bp,h,t->bh,0); if(o+bp<=sz) memcpy(dst+o,px+((size_t)y*rw+x)*bp,bp); } }
+    else if(t->bl) swizzle(dst,px,w*bp,w*bp,h,t->bh); else memcpy(dst,px,(size_t)w*h*bp); }
   free(px); t->hash=rt_sig(gva);
-  { static int nlog; u64 t1=plat_ns(); if(nlog<6 || (t1-t0)>8000000ull && nlog<30){ nlog++; LOG("gpu: depth-stencil %ux%u (format %x) at %llx copied to memory for a DMA copy (%.1f ms)\n",w,h,t->fkey&0xFF,(unsigned long long)gva,(t1-t0)/1e6); } }
+  { static int nlog; u64 t1=plat_ns(); if(nlog<6 || (t1-t0)>8000000ull && nlog<30){ nlog++; LOG("gpu: depth-stencil %ux%u (format %x) at %llx copied to memory for a DMA copy (%s %ux%u, %.1f ms)\n",w,h,t->fkey&0xFF,(unsigned long long)gva,sub?"part,":"whole,",sub?rw:w,sub?rh:h,(t1-t0)/1e6); } }
   trace_note("  (depth-stencil %llx -> memory, %u bytes/px)\n",(unsigned long long)gva,bp); }
 
 void gpu_gl_rt_flush(u64 gva){
@@ -1839,8 +1934,8 @@ static void state_dirty(void){ g_state_ok=0; g_gs_ok=0; }
 void gpu_gl_state_dirty(void){ state_dirty(); }   /* the in-game menu drew with its own GL state (beyond_ui/ov.cpp) */
 /* FPS counter (main.c fps_overlay_rects) onto the window's framebuffer, as scissored clears */
 void gpu_gl_fps_overlay(void){
-  extern int fps_overlay_rects(int,int,int(*)[5],int); int (*r)[5]; int buf[64][5]; r=buf; int w=1,h=1; backend_window_size(&w,&h);
-  int n=fps_overlay_rects(w,h,r,64); if(!n) return;
+  extern int fps_overlay_rects(int,int,int(*)[5],int); int (*r)[5]; int buf[96][5]; r=buf; int w=1,h=1; backend_window_size(&w,&h);
+  int n=fps_overlay_rects(w,h,r,96); if(!n) return;
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER,0); glEnable(GL_SCISSOR_TEST); glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
   for(int i=0;i<n;i++){ glScissor(r[i][0],h-r[i][1]-r[i][3],r[i][2],r[i][3]);
     if(r[i][4]) glClearColor(1.0f,0.92f,0.2f,1.0f); else glClearColor(0.0f,0.0f,0.0f,1.0f);
@@ -1877,7 +1972,7 @@ static void apply_state(GpuChannel* ch){
     float n, f; memcpy(&n,&r[0x302],4); memcpy(&f,&r[0x303],4);
     /* depth goes through the viewport transform (z*scale_z+translate_z) like on hw / yuzu's vk backend.
        SMO's fog pass draws at z=1 with NOTEQUAL to skip the sky, so this has to be exact */
-    if((vt[2]!=0.0f || vt[5]!=0.0f) && !getenv("SWR_DEPTH_REGS")){ float red= (r[0x35F]&1)? 0.0f : 1.0f; n=vt[5]-vt[2]*red; f=vt[5]+vt[2];
+    if((vt[2]!=0.0f || vt[5]!=0.0f) && !getenv_cached_depthregs()){ float red= (r[0x35F]&1)? 0.0f : 1.0f; n=vt[5]-vt[2]*red; f=vt[5]+vt[2];
       if(fabsf_(n)<1e-6f) n=0.0f; if(fabsf_(n-1.0f)<1e-6f) n=1.0f; if(fabsf_(f)<1e-6f) f=0.0f; if(fabsf_(f-1.0f)<1e-6f) f=1.0f; }
     glDepthRangeIndexed(0,n,f); g_dl_dr[0]=n; g_dl_dr[1]=f;
     if(r[0x380]&1){ u32 xs=r[0x381], ys=r[0x382]; glEnable(GL_SCISSOR_TEST); glScissorIndexed(0,(GLint)((xs&0xFFFF)*g_scale),(GLint)((ys&0xFFFF)*g_scale),(GLsizei)(((xs>>16)-(xs&0xFFFF))*g_scale+0.5f),(GLsizei)(((ys>>16)-(ys&0xFFFF))*g_scale+0.5f)); }
@@ -1929,6 +2024,78 @@ static u32 attr_count(u32 size){ switch(size){ case 0x01: return 4; case 0x02: r
   case 0x12: return 1; case 0x13: return 3; case 0x18: return 2; case 0x1B: return 1; case 0x1D: return 1; case 0x30: return 4; case 0x31: return 3; } return 4; }
 
 static u32 attr_bits(u32 size){ switch(size){ case 0x01: case 0x02: case 0x04: case 0x12: return 32; case 0x03: case 0x05: case 0x0F: case 0x1B: return 16; case 0x30: case 0x31: return 0; } return 8; }
+
+/* a vertex attribute format (the hardware's size code, type 1 snorm 2 unorm 3 sint 4 uint 5 uscaled 6 sscaled 7 float,
+   BGRA order) as GL's glVertexAttrib(I)Pointer arguments, and as the format word of an instanced attribute the vertex
+   shader reads itself (shader.c g_ia_glsl: count | bits<<4 | type<<12 | bgra<<16 | packed<<20) */
+static u32 va_fmt(u32 size, u32 ty, int bgra, GLint* gcnt, GLenum* gt_, GLboolean* norm_){
+  u32 cnt=attr_count(size), bits=attr_bits(size);
+  GLenum gt; GLboolean norm= ty==1||ty==2;
+  if(size==0x30) gt= ty==1? GL_INT_2_10_10_10_REV : GL_UNSIGNED_INT_2_10_10_10_REV;
+  else if(size==0x31) gt=GL_UNSIGNED_INT_10F_11F_11F_REV;
+  else if(ty==7) gt= bits==32? GL_FLOAT : GL_HALF_FLOAT;
+  else if(ty==1||ty==3||ty==6) gt= bits==32? GL_INT : bits==16? GL_SHORT : GL_BYTE;
+  else gt= bits==32? GL_UNSIGNED_INT : bits==16? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
+  int bg= bgra && cnt==4; GLint gc= bg? GL_BGRA : (GLint)cnt; if(bg) norm=GL_TRUE;   /* GL takes BGRA normalized only */
+  u32 t= bg && ty!=1? 2u : ty, pk= size==0x30? 1u : size==0x31? 2u : 0u;
+  if(gcnt) *gcnt=gc; if(gt_) *gt_=gt; if(norm_) *norm_=norm;
+  return cnt|(bits<<4)|(t<<12)|((u32)bg<<16)|(pk<<20); }
+/* instanced attributes read by the vertex shader (shader.h), checked once against the hardware vertex fetch: each
+   format, four instances from a base instance (one in three with divisor 2), at unaligned offsets for the 8- and 16-bit
+   ones. Any difference, or a shader that doesn't compile, turns it off (logged). The programs and the vertex array stay:
+   glq's uniform-location cache is by program name, so a deleted one's name must not come back */
+static int ia_selftest(void){
+  static const u8 tf[][3]={{0x01,7,0},{0x02,7,0},{0x04,7,0},{0x12,7,0},{0x03,7,0},{0x05,7,0},{0x0F,7,0},{0x1B,7,0},{0x0A,2,0},{0x0A,2,1},{0x0A,1,0},
+    {0x0A,5,0},{0x0A,6,0},{0x13,2,0},{0x18,1,0},{0x1D,2,0},{0x03,2,0},{0x03,1,0},{0x0F,6,0},{0x05,5,0},{0x30,2,0},{0x30,1,0},{0x30,5,0},{0x31,7,0},
+    {0x0A,4,0},{0x0A,3,0},{0x0F,3,0},{0x0F,4,0},{0x12,4,0},{0x01,3,0},{0x1D,4,0}};
+  u8 data[512]; u32 x=0x2545F491u; for(int i=0;i<512;i++){ x=x*1664525u+1013904223u; data[i]=(u8)(x>>24); }
+  const int rb_bind=g_ia_bind+1; char err[1024]; err[0]=0; int fail=0, live=0; int tr= getenv("SWR_TRACE_IA_CHECK")!=NULL;
+  GLuint hw[3]={0}, fe[3]={0};
+  static const char* const ty3[3]={"vec4","uvec4","ivec4"}; static const char* const out3[3]={"floatBitsToUint(%s)","%s","uvec4(%s)"};
+  static const char* const cv3[3]={"swr_iaf(q,p.z)","swr_iau(q,p.z)","ivec4(swr_iau(q,p.z))"};
+  for(int k=0;k<3 && !fail;k++){
+    char o1[64], o2[64], fetch[1024]; snprintf(o1,sizeof o1,out3[k],"a"); snprintf(o2,sizeof o2,out3[k],"in_attr0");
+    snprintf(fetch,sizeof fetch,g_ia_fetch,0,0,0,0,0,0,0,cv3[k]);
+    size_t n=strlen(g_ia_glsl)+4096; char* a=malloc(n); char* b=malloc(n);
+    snprintf(a,n,"#version 440 core\nlayout(location=0) in %s a;\nlayout(std430, binding=%d) buffer SWR_R { uvec4 v[]; } res;\nvoid main(){ res.v[gl_InstanceID]=%s; gl_Position=vec4(0.0); }\n",ty3[k],rb_bind,o1);
+    snprintf(b,n,"#version 440 core\n#extension GL_ARB_shader_draw_parameters : require\n%s in_attr0;\nlayout(std430, binding=%d) readonly buffer SWR_IA0 { uint d[]; } swr_ia0;\n"
+      "uniform uvec4 swr_iap[1];\n%slayout(std430, binding=%d) buffer SWR_R { uvec4 v[]; } res;\nvoid main(){\n%s  res.v[gl_InstanceID]=%s; gl_Position=vec4(0.0); }\n",ty3[k],g_ia_bind,g_ia_glsl,rb_bind,fetch,o2);
+    GLuint sa=compile(GL_VERTEX_SHADER,a,err,sizeof err), sb= sa? compile(GL_VERTEX_SHADER,b,err,sizeof err) : 0;
+    if(sa && sb){ hw[k]=link2(sa,0,0); fe[k]=link2(sb,0,0); }
+    if(sa) glDeleteShader(sa); if(sb) glDeleteShader(sb); free(a); free(b);
+    if(!hw[k] || !fe[k]){ LOG("gpu: instanced attribute check: test shader %d not built: %.300s\n",k,err[0]? err : "link failed"); fail=1; } }
+  GLuint vb=0, rb[2]={0,0}, vao=0;
+  if(!fail){
+    glGenVertexArrays(1,&vao); glBindVertexArray(vao);
+    glGenBuffers(1,&vb); glBindBuffer(GL_ARRAY_BUFFER,vb); glBufferData(GL_ARRAY_BUFFER,sizeof data,data,GL_STATIC_DRAW);
+    glGenBuffers(2,rb); for(int k=0;k<2;k++){ glBindBuffer(GL_SHADER_STORAGE_BUFFER,rb[k]); glBufferData(GL_SHADER_STORAGE_BUFFER,64,NULL,GL_DYNAMIC_READ); }
+    glEnable(GL_RASTERIZER_DISCARD); }
+  for(u32 t=0;t<sizeof tf/sizeof tf[0] && !fail;t++){
+    u32 size=tf[t][0], ty=tf[t][1]; int bgra=tf[t][2]; GLint gc; GLenum gt; GLboolean nm; u32 fmt=va_fmt(size,ty,bgra,&gc,&gt,&nm);
+    int k= ty==4? 1 : ty==3? 2 : 0; u32 bits=attr_bits(size); u32 off= bits==8? 5 : bits==16? 6 : 4, stride=24, div= t%3==0? 2 : 1;
+    u32 res[2][16]; static const u32 zero[16];
+    for(int path=0;path<2;path++){
+      glBindBuffer(GL_SHADER_STORAGE_BUFFER,rb[path]); glBufferSubData(GL_SHADER_STORAGE_BUFFER,0,64,zero);
+      glBindBufferBase(GL_SHADER_STORAGE_BUFFER,(GLuint)rb_bind,rb[path]);
+      if(path==0){ glBindBuffer(GL_ARRAY_BUFFER,vb); if(k) glVertexAttribIPointer(0,gc,gt,(GLsizei)stride,(void*)(size_t)off); else glVertexAttribPointer(0,gc,gt,nm,(GLsizei)stride,(void*)(size_t)off);
+        glVertexAttribDivisor(0,div); glEnableVertexAttribArray(0); glUseProgram(hw[k]); }
+      else { glDisableVertexAttribArray(0); glBindBufferBase(GL_SHADER_STORAGE_BUFFER,(GLuint)g_ia_bind,vb); glUseProgram(fe[k]);
+        u32 p[4]={off,stride,fmt,div}; glq_prog_uniform_iap(fe[k],1,p); }
+      glDrawArraysInstancedBaseInstance(GL_POINTS,0,1,4,3);
+      glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+      glBindBuffer(GL_SHADER_STORAGE_BUFFER,rb[path]); glGetBufferSubData(GL_SHADER_STORAGE_BUFFER,0,64,res[path]); }
+    for(int e=0;e<16;e++) if(res[0][e]) live=1;   /* the draws ran (all zeros would match too) */
+    if(tr) LOG("gpu: instanced attribute check: format %02x type %u%s divisor %u: hardware %08x %08x %08x %08x / %08x %08x %08x %08x, shader %08x %08x %08x %08x / %08x %08x %08x %08x\n",size,ty,bgra? " BGRA" : "",div,
+      res[0][0],res[0][1],res[0][2],res[0][3],res[0][12],res[0][13],res[0][14],res[0][15],res[1][0],res[1][1],res[1][2],res[1][3],res[1][12],res[1][13],res[1][14],res[1][15]);
+    for(int e=0;e<16 && !fail;e++){ u32 h=res[0][e], f=res[1][e]; if(h==f) continue;
+      if(!k){ float fh, ff; memcpy(&fh,&h,4); memcpy(&ff,&f,4);
+        if((fh!=fh && ff!=ff) || fabsf(fh-ff)<=1e-6f*fmaxf(1.f,fabsf(fh))) continue; }
+      LOG("gpu: instanced attribute check: format %02x type %u%s, instance %d component %d: hardware %08x, shader %08x\n",size,ty,bgra? " BGRA" : "",e/4,e%4,h,f); fail=1; } }
+  if(!fail && !live){ LOG("gpu: instanced attribute check: the test draws wrote nothing\n"); fail=1; }
+  if(vao){ glDisableVertexAttribArray(0); glVertexAttribDivisor(0,0); glBindVertexArray(0); glDisable(GL_RASTERIZER_DISCARD); glUseProgram(0);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER,(GLuint)rb_bind,0); glBindBufferBase(GL_SHADER_STORAGE_BUFFER,(GLuint)g_ia_bind,0); glBindBuffer(GL_SHADER_STORAGE_BUFFER,0); glBindBuffer(GL_ARRAY_BUFFER,0);
+    glDeleteBuffers(1,&vb); glDeleteBuffers(2,rb); }
+  return !fail; }
 
 static GLenum topo(u32 t){ switch(t){ case 0: return GL_POINTS; case 1: return GL_LINES; case 2: return GL_LINE_LOOP; case 3: return GL_LINE_STRIP; case 4: return GL_TRIANGLES; case 5: return GL_TRIANGLE_STRIP;
   case 6: return GL_TRIANGLE_FAN; case 10: return GL_LINES_ADJACENCY; case 11: return GL_LINE_STRIP_ADJACENCY; case 12: return GL_TRIANGLES_ADJACENCY; case 13: return GL_TRIANGLE_STRIP_ADJACENCY; case 14: return GL_PATCHES; } return GL_TRIANGLES; }
@@ -2256,7 +2423,7 @@ static Sh* fs_get_keyed(GpuChannel* ch, u64 addr){
   if(nt){ u32 tcb=r[0x982]; u64 tic_base=((u64)r[0x55D]<<32)|r[0x55E]; u64 cba=g_cb.cb[4][tcb&31];
     for(int i=0;i<nt;i++){ ShTex* st=&s0->si.tex[i]; if(st->shadow) continue; u32 handle=sh_tex_handle(4,tcb,st); (void)cba;
       u32 tic[8]; gmem_read(tic_base+(handle&0xFFFFF)*32ull,tic,32); u32 ty=(tic[0]>>7)&7;
-      Tex* t=tex_from_tic(tic);
+      u64 tq0=plat_ns(); Tex* t=tex_from_tic(tic); g_sh_tex_ns+=plat_ns()-tq0;
       { static int dbg=-1, nd; if(dbg<0) dbg=getenv("SWR_DBG_DEPTHTEX")!=NULL; static u32 seenf[128]; int nf=0; if(dbg){ u32 fk=tic[0]&0x7F; if(!seenf[fk]){ seenf[fk]=1; nf=1; } }
         static u64 it; it++; if(dbg && (it%5000)==0) LOG("dbg depthtex: %llu texture checks so far, fmt %x\n",(unsigned long long)it,tic[0]&0x7F);
         if(dbg && nd<400 && (nf || (tic[0]&0x7F)==0x29 || (tic[0]&0x7F)==0x2A || (tic[0]&0x7F)==0x2B || (tic[0]&0x7F)==0x30 || (tic[0]&0x7F)==0x2F)){ nd++; LOG("dbg depthtex: shader %016llx slot %d tic %08x t=%p depth=%d fmt=%x cmask=%x\n",(unsigned long long)s0->hash,i,tic[0],(void*)t,t? t->f.depth : -1,t? t->f.fmt : 0,st->cmask); } }
@@ -2303,11 +2470,7 @@ static struct {
   u64 stable, stable_z, chosen, chosen_z; int streak, missing, done, reset, evals, evaluated;
   Tex *need, *need_z;    /* DLSS runs before the draw that first reads the scene target */
 } g_dlg;
-#ifdef SWR_RELEASE   /* the public release has no DLSS (NVIDIA's licence question is open): off whatever the .ini says */
-static int dlg_on(void){ return 0; }
-#else
 static int dlg_on(void){ return snxvk_dlss_mode>0 && !g_gles && !dlgl_failed(); }
-#endif
 static int dlg_full_hdr(const Tex* t){ return t && t->f.ifmt==GL_R11F_G11F_B10F && g_dlg.scene_w && t->w==g_dlg.scene_w && t->h==g_dlg.scene_h; }
 static int dlg_written(u64 a){ for(int i=0;i<g_dlg.nwritten;i++) if(g_dlg.written[i]==a) return 1; return 0; }
 static Tex* dlg_find(u64 gva, int depth){ for(Tex* t=texh[hkey(gva)];t;t=t->next) if(t->gva==gva && t->is_rt && !!t->f.depth==depth) return t; return NULL; }
@@ -2839,11 +3002,15 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
   Sh* vs=NULL; Sh* fs=NULL;
   u32 attr_int=0, attr_sint=0;
   for(int i=0;i<32;i++){ u32 a=r[0x458+i]; u32 ty=(a>>27)&7; if(ty==3||ty==4){ attr_int|=1u<<i; if(ty==3) attr_sint|=1u<<i; } }
+  u32 attr_inst=0;   /* attributes from an instanced vertex buffer (the 16 bound below), read by the vertex shader itself */
+  if(g_ia_bind && g_sep>0) for(int i=0;i<16;i++){ u32 a=r[0x458+i]; u32 b=a&31; if(!((a>>6)&1) && (r[0x700+b*4]&0x1000) && r[0x620+b]) attr_inst|=1u<<i; }
   /* stage slots: 0 VertexA, 1 VertexB, 2 TessCtrl, 3 TessEval, 4 Geometry, 5 Fragment.
      VertexB is always on even with the enable bit clear (NVN doesn't set it) */
   g_last_r3d=r;
   for(int i=1;i<6;i+=4){ u32 cfg=r[0x800+i*0x10]; if(i!=1 && !(cfg&1)) continue; u64 addr=code+r[0x801+i*0x10];
-    if(i==1) TM(TM_SH,vs=shader_get(addr,ST_VS,attr_int,attr_sint)); else TM(TM_SH,fs=fs_get_keyed(ch,addr)); }
+    { extern volatile unsigned long long g_glq_wait_ns; u64 w0=g_glq_wait_ns;
+      if(i==1){ g_vs_iak=attr_inst; TM(TM_SH,vs=shader_get(addr,ST_VS,attr_int,attr_sint)); g_vs_iak=0; } else TM(TM_SH,fs=fs_get_keyed(ch,addr));
+      g_sh_glw_ns+=g_glq_wait_ns-w0; } }
   /* geometry stage (separate programs only): keyed by the input primitive and the vertex stage's outputs, which a
      passthrough shader sends on. SWR_NO_GS=1: draw without it as before */
   Sh* gs=NULL;
@@ -2913,7 +3080,7 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
   /* view volume clip control (0x64F): bits 3/4 clamp depth at the near/far planes instead of clipping. Prime 4 sets
      both on every draw (0x101a); without the clamp, geometry right at a plane (its shadow-tile reset triangles, the
      first-person cannon close to the near plane) was cut away */
-  { static int cl=-1; int want= (r[0x64F]&0x18)!=0 && !getenv("SWR_NO_DEPTH_CLAMP"); if(want!=cl){ if(want) glEnable(0x864F /* GL_DEPTH_CLAMP */); else glDisable(0x864F); cl=want; } }
+  { static int cl=-1, noclamp=-1; if(noclamp<0) noclamp=getenv("SWR_NO_DEPTH_CLAMP")!=NULL; int want= (r[0x64F]&0x18)!=0 && !noclamp; if(want!=cl){ if(want) glEnable(0x864F /* GL_DEPTH_CLAMP */); else glDisable(0x864F); cl=want; } }
   { static u64 dh=1; static int nd; if(dh==1){ const char* e=getenv("SWR_DBG_CBDUMP"); dh= e? strtoull(e,NULL,16) : 0; }   /* debugging: one draw's constant buffers (+ an RT) to captures/cbdump */
     static int armed; if(dh && fs->hash==dh && !armed){ FILE* g=fopen("captures/cbdump/go","rb"); if(g){ fclose(g); remove("captures/cbdump/go"); armed=1; nd=0; } }   /* armed by creating the file */
     if(dh && fs->hash==dh && armed && nd<3){ nd++; if(nd==3) armed=0; plat_mkdir("captures"); plat_mkdir("captures/cbdump");
@@ -2958,6 +3125,10 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
   u64 tb0_=plat_ns();
   glBindVertexArray(g_vao);
   u32 used=vs->si.in_mask;
+  /* instanced attributes the vertex shader reads itself (shader.h): the k-th one's buffer at storage binding g_ia_bind+k,
+     where it is and how to decode it in swr_iap[k] */
+  u32 iaf= vs->ia_req? swr_ia_mask(vs->ia_req,used,vs->si.ngbuf) : 0, ia_done=0, ia_p[64]; int ia_n=0;
+  for(u32 m=iaf;m;m&=m-1) ia_n++;
   /* attrib state cache for g_vao */
   static u32 va_en; static u32 va_key[16][8]; static int va_const[16];
   if(g_va_inval){ g_va_inval=0; memset(va_key,0,sizeof va_key); }
@@ -2980,15 +3151,12 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
         if(vl_lim[h]!=lim || start<vl_lo[h]){ if(vl_lim[h]==lim && vl_lo[h]-start>(16u<<20)) vl_lo[h]=start; else if(vl_lim[h]!=lim){ vl_lim[h]=lim; vl_lo[h]=start; } else vl_lo[h]=start; }
         if(start-vl_lo[h]<=(16u<<20)){ vb_base=vl_lo[h]; len=lim-vb_base+1; if(len>64u<<20){ len=64u<<20; vb_base=start; len=lim-start+1; if(len>64u<<20) len=64u<<20; } } } }
     GLuint vbid=buf_cached(GL_ARRAY_BUFFER,vb_base,len); off+=(u32)(start-vb_base);
-    u32 cnt=attr_count(size), bits=attr_bits(size);
-    GLenum gt; GLboolean norm= ty==1||ty==2;
-    if(size==0x30) gt= ty==1? GL_INT_2_10_10_10_REV : GL_UNSIGNED_INT_2_10_10_10_REV;
-    else if(size==0x31) gt=GL_UNSIGNED_INT_10F_11F_11F_REV;
-    else if(ty==7) gt= bits==32? GL_FLOAT : GL_HALF_FLOAT;
-    else if(ty==1||ty==3||ty==6) gt= bits==32? GL_INT : bits==16? GL_SHORT : GL_BYTE;
-    else gt= bits==32? GL_UNSIGNED_INT : bits==16? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
-    GLint gcnt= (bgra && cnt==4)? GL_BGRA : (GLint)cnt; if(gcnt==GL_BGRA) norm=GL_TRUE;
+    u32 cnt=attr_count(size); GLint gcnt; GLenum gt; GLboolean norm; u32 iafmt=va_fmt(size,ty,bgra,&gcnt,&gt,&norm);
     u32 div= r[0x620+buf]? (va[3]? va[3] : 1) : 0;
+    if((iaf>>i)&1){ int k=0; for(u32 m=iaf&((1u<<i)-1u);m;m&=m-1) k++;
+      VA_OFF(i); va_key[i][0]=0; va_const[i]=0;   /* not a hardware attribute now; specified again if it becomes one */
+      ia_p[k*4]=off; ia_p[k*4+1]=stride; ia_p[k*4+2]=iafmt; ia_p[k*4+3]=div? div : 1;
+      glBindBufferBase(GL_SHADER_STORAGE_BUFFER,(GLuint)(g_ia_bind+k),vbid); ia_done|=1u<<k; continue; }
     u32 key[8]={vbid,(u32)gcnt,gt,(u32)norm|((ty==3||ty==4)? 2u : 0u),stride,off,div,cnt};
     if(!(va_en&(1u<<i))){ glEnableVertexAttribArray(i); va_en|=1u<<i; }
     va_const[i]=0;
@@ -2997,6 +3165,11 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
       else glVertexAttribPointer(i,gcnt,gt,norm,stride,(void*)(size_t)off);
       glVertexAttribDivisor(i,div); }
   }
+  if(iaf){ static GLuint ia_dummy;   /* an attribute without data reads (0,0,0,1): no components, from a small zero buffer */
+    { static int said; if(!said){ said=1; LOG("gpu: first draw reading instanced attributes in the vertex shader: frame %u, vs %016llx, attributes %x\n",g_frame,(unsigned long long)vs->hash,iaf); } }
+    for(int k=0;k<ia_n;k++) if(!((ia_done>>k)&1)){ if(!ia_dummy){ static const u32 z[16]; glGenBuffers(1,&ia_dummy); glBindBuffer(GL_SHADER_STORAGE_BUFFER,ia_dummy); glBufferData(GL_SHADER_STORAGE_BUFFER,sizeof z,z,GL_STATIC_DRAW); }
+      ia_p[k*4]=ia_p[k*4+1]=ia_p[k*4+2]=0; ia_p[k*4+3]=1; glBindBufferBase(GL_SHADER_STORAGE_BUFFER,(GLuint)(g_ia_bind+k),ia_dummy); }
+    if(vs->ia_sp!=vpp || vs->ia_n!=ia_n || memcmp(vs->ia_last,ia_p,(size_t)ia_n*16)){ memcpy(vs->ia_last,ia_p,(size_t)ia_n*16); vs->ia_n=ia_n; vs->ia_sp=vpp; glq_prog_uniform_iap(vpp,ia_n,ia_p); } }
   g_tm[TM_BUF]+=plat_ns()-tb0_; tb0_=plat_ns();
   GLenum mode=topo(topology);
   if(topology==7 || topology==8 || topology==9){ mode=GL_TRIANGLE_FAN; if(topology==7) mode=GL_TRIANGLES; if(topology==8) mode=GL_TRIANGLE_STRIP; }   /* quad strip = tri strip */
@@ -3655,7 +3828,8 @@ static void warm_load(void){
   for(;;){ u32 mg,a,b; u64 key; if(fread(&mg,4,1,f)!=1 || (mg!=0x4B435053 && mg!=0x33504853) || fread(&key,8,1,f)!=1) break;
     if(mg==0x33504853){ u32 st=0; if(fread(&st,4,1,f)!=1 || fread(&a,4,1,f)!=1 || a>(8u<<20)) break;
       char* src=malloc(a+1); if(fread(src,1,a,f)!=a){ free(src); break; } src[a]=0;
-      if(pk_has(key)){free(src);continue;}pk_put(key);
+      /* a stale translation (shader.h) is not queued and its key stays free, so the pack takes the new one */
+      if(pk_has(key) || shader_glsl_stale(src)){free(src);continue;}pk_put(key);
       if(g_worker!=1){
         if(g_pcache>0 && (st!=ST_VS || strstr(src,"gl_Position = vec4(0.0, 0.0, 0.0, 1.0)"))){
           char path[160];snprintf(path,sizeof path,"shader_cache/%s_s%016llx.bin",g_pc_tag,(unsigned long long)key);
@@ -3668,7 +3842,7 @@ static void warm_load(void){
     if(fread(&a,4,1,f)!=1 || a>(8u<<20)) break;
     char* vs=malloc(a+1); if(fread(vs,1,a,f)!=a){ free(vs); break; } vs[a]=0;
     if(fread(&b,4,1,f)!=1 || b>(8u<<20)){ free(vs); break; } char* fs=malloc(b+1); if(fread(fs,1,b,f)!=b){ free(vs); free(fs); break; } fs[b]=0;
-    if(pk_has(key)){ free(vs); free(fs); continue; } pk_put(key);
+    if(pk_has(key) || shader_glsl_stale(vs) || shader_glsl_stale(fs)){ free(vs); free(fs); continue; } pk_put(key);
     char path[160]; snprintf(path,sizeof path,"shader_cache/%s_%016llx.bin",g_pc_tag,(unsigned long long)key);
     FILE* t= g_pcache? fopen(path,"rb") : NULL; if(t){ fclose(t); free(vs); free(fs); continue; }   /* already have a binary for this PC */
     if(wq_n>=cap){ cap= cap? cap*2 : 256; wq=realloc(wq,cap*sizeof *wq); } wq[wq_n].key=key; wq[wq_n].vs=vs; wq[wq_n].fs=fs; wq[wq_n].sep=0; wq[wq_n].stage=0; wq_n++; }
@@ -3691,8 +3865,8 @@ static void warm_step(void){
     glDeleteProgram(wj[j].p); glDeleteShader(wj[j].a); glDeleteShader(wj[j].b); wj[j]=wj[--wj_n]; wq_done++;
     if(wq_done==wq_n) LOG("shaders: precompiled pack (%u programs)\n",wq_n); }
   while(wj_n<4 && wq_i<wq_n){ PackEnt* e=&wq[wq_i++]; if(e->sep){ free(e->vs); e->vs=NULL; wq_done++; continue; } WarmJob* j=&wj[wj_n++]; j->key=e->key;
-    j->a=glCreateShader(GL_VERTEX_SHADER); const char* s1=e->vs; glShaderSource(j->a,1,&s1,NULL); glCompileShader(j->a);
-    j->b=glCreateShader(GL_FRAGMENT_SHADER); const char* s2=e->fs; glShaderSource(j->b,1,&s2,NULL); glCompileShader(j->b);
+    j->a=glCreateShader(GL_VERTEX_SHADER); const char* s1=e->vs; sh_source(j->a,s1); glCompileShader(j->a);
+    j->b=glCreateShader(GL_FRAGMENT_SHADER); const char* s2=e->fs; sh_source(j->b,s2); glCompileShader(j->b);
     j->p=glCreateProgram(); glAttachShader(j->p,j->a); glAttachShader(j->p,j->b); p_glProgramParameteri(j->p,GL_PROGRAM_BINARY_RETRIEVABLE_HINT,GL_TRUE); glLinkProgram(j->p);
     free(e->vs); free(e->fs); e->vs=e->fs=NULL; } }
 /* ============================================================ shader pre-build (ini prebuild_shaders=1)
@@ -3765,13 +3939,16 @@ static void prebuild_shaders(void){
       else { trans_ndep=0; trans_overflow=0; g_shader_cb_read=pb_no_cb; src=shader_to_glsl(buf+o,avail,stage,&si); g_shader_cb_read=sh_cb_read;
         if(!src || si.unsupported){ free(src); failed++; continue; }
         src=sh_post(src,stage); if(stage==ST_FS) src=sh_nan_guard(src); translated_save(tk,&si,src); }   /* translated_save skips one that needed constant buffers */
+      /* a BRX table needs the constant buffers, which a pre-build has not: every instruction would be a case, NVIDIA compiles
+         that for minutes to fail, and the draw translates it again with the table anyway (another program) */
+      if(strstr(src,SH_ALL_CASES)){ free(src); continue; }
       if(stage==ST_VS) src=dlg_vs_xfb(src);
       Sh* s=calloc(1,sizeof *s); s->stage=stage; s->hash=h; s->src=src; u64 key=sh_key(s);
       char bp[200]; snprintf(bp,sizeof bp,"shader_cache/%s_s%016llx.bin",g_pc_tag,(unsigned long long)key);
       FILE* t=fopen(bp,"rb");
       if(t){ fclose(t); had++; }
       else { u64 c0=plat_ns();
-        GLuint a=glCreateShader(stage==ST_VS? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER); const char* s1=src; glShaderSource(a,1,&s1,NULL); glCompileShader(a);
+        GLuint a=glCreateShader(stage==ST_VS? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER); const char* s1=src; sh_source(a,s1); glCompileShader(a);
         GLuint p=glCreateProgram(); glAttachShader(p,a); p_glProgramParameteri(p,0x8258,GL_TRUE); p_glProgramParameteri(p,GL_PROGRAM_BINARY_RETRIEVABLE_HINT,GL_TRUE);
         glLinkProgram(p); glDeleteShader(a); GLint ok=0; glGetProgramiv(p,GL_LINK_STATUS,&ok);
         if(ok){ binary_save(p,key,1); built++;
@@ -3803,7 +3980,7 @@ typedef struct { u8* code; u32 avail; int stage; u64 h, t; } MemProg;
 static MemProg* g_mp; static u32 g_mp_n, g_mp_cap, g_mp_next; static PMutex g_mp_m; static int g_mp_on=-1;
 static u32 g_mp_found, g_mp_built, g_mp_had, g_mp_failed, g_mp_logged; static u64 g_mp_ns;
 typedef struct { WJob* j; u64 key; int stage; } MpJob;
-static MpJob g_mpj[64]; static int g_mpj_n;
+static MpJob g_mpj[128]; static int g_mpj_n;   /* 63 + the variants of the last shader taken */
 /* Which vertex attributes a vertex shader reads as integers (the draw learns it from the vertex format: shader_get
    attr_int), guessed from how its float translation first uses each register loaded from one: an index scaled by a stride
    (bitfieldExtract(r,0,16) * ...), shifted or added is an integer (bone and instance indices); uintBitsToFloat or
@@ -3896,7 +4073,7 @@ static void mp_scan_thread(void* arg){ plat_diag_role("shader-scan"); (void)arg;
       while(plat_ns()<until){ if(__atomic_exchange_n(&g_mp_wake,0,__ATOMIC_ACQ_REL)){ woke=1; break; } plat_sleep_ns(20000000); } } } }
 static void mem_prebuild_step(void){
   if(g_mp_on<0){ g_mp_on= g_opt_prebuild && !g_gles && g_sep==1 && g_worker==1 && g_pcache>0 && !getenv("SWR_NO_MEM_PREBUILD");
-    if(g_mp_on){ pm_init(&g_mp_m); if(plat_thread(mp_scan_thread,NULL,512*1024)) g_mp_on=0; }
+    if(g_mp_on){ pm_init(&g_mp_m); if(!g_xs && plat_thread(mp_scan_thread,NULL,512*1024)) g_mp_on=0; }   /* extracting: the files are the scan */
     LOG("shaders: pre-build from GPU memory %s\n",g_mp_on? "on (shaders are built as soon as the game loads them, before it draws with them)" : "off"); }
   if(!g_mp_on) return;
   /* finished compiles: keep the program ready for the game's first draw */
@@ -3914,14 +4091,18 @@ static void mem_prebuild_step(void){
        the draw computes (no integer targets: g_fs_rtk 0x5A5A0000). It was most of the first-draw compiles of a new area.
        Building both would add about 700 compiles to the 1900 of the first area, for the 2 in 48 guesses that are wrong */
     u32 vtm=0; int nv=1;   /* vertex shaders: vtm = the integer attributes (vs_guess_int_attrs), key2 is that mask */
-    for(int v=0;v<nv;v++){
+    /* and the instanced variants this vertex shader was drawn with before (ia_hint_add), after those */
+    int ihv[4], nh=0; if(stage==ST_VS && g_ia_bind){ ia_hints_load(); for(int q=0;q<g_iah_n && nh<4;q++) if(g_iah[q].h==h) ihv[nh++]=q; }
+    for(int v=0;v<nv+nh;v++){
     g_mp_found++;
-    ShaderInfo si; memset(&si,0,sizeof si); u32 key2=0;
-    if(v && stage==ST_FS){ si.tex_int_mask=vtm; key2= vtm*0x9E3779B1u ^ 0x5A5A0000u; } else if(v){ si.attr_int_mask=vtm; key2=vtm; }
+    ShaderInfo si; memset(&si,0,sizeof si); u32 key2=0; const IaHint* hv= v>=nv? &g_iah[ihv[v-nv]] : NULL;
+    if(hv){ si.attr_int_mask=hv->ai; si.attr_sint_mask=hv->as; key2=vs_key2(hv->ai,hv->as,hv->iak); }
+    else if(v && stage==ST_FS){ si.tex_int_mask=vtm; key2= vtm*0x9E3779B1u ^ 0x5A5A0000u; } else if(v){ si.attr_int_mask=vtm; key2=vtm; }
     g_sh_bind= stage==ST_VS? 0 : 4;
     u64 tk=translated_key(h,stage,key2,&si); Translated* c=translated_get(tk); char* src=NULL;
     if(c){ si=c->si; src=malloc(strlen(c->src)+1); strcpy(src,c->src); if(!v) mp_seen_put(h,stage,1); }
-    else { trans_ndep=0; trans_overflow=0; g_shader_cb_read=pb_no_cb; src=shader_to_glsl(mp.code,mp.avail,stage,&si); g_shader_cb_read=sh_cb_read;
+    else { trans_ndep=0; trans_overflow=0; g_shader_cb_read=pb_no_cb; g_vs_ia_req= hv? hv->iak : 0; src=shader_to_glsl(mp.code,mp.avail,stage,&si); g_vs_ia_req=0; g_shader_cb_read=sh_cb_read;
+      if(hv) si.attr_sint_mask=hv->as;   /* as shader_get keeps it */
       if(!v) mp_seen_put(h,stage,trans_overflow? 3 : 1);
       if(!src || si.unsupported){ /* why, by the first instruction the translator lacks: logged with the summary */
         static char why[16][24]; static u32 nwhy[16]; const char* w= !src? "no GLSL" : si.first_unsupported; char op[24]; snprintf(op,sizeof op,"%.*s",(int)strcspn(w," "),w);
@@ -3929,11 +4110,13 @@ static void mem_prebuild_step(void){
         if(getenv("SWR_TRACE_PREBUILD") || g_mp_failed%50==49){ char l[400]; int o=0; for(int q=0;q<16 && why[q][0];q++) o+=snprintf(l+o,sizeof l-o," %s:%u",why[q],nwhy[q]); LOG("shaders: pre-build: not translated, by first missing instruction:%s\n",l); }
         free(src); g_mp_failed++; break; }
       src=sh_post(src,stage); if(stage==ST_FS) src=sh_nan_guard(src); translated_save(tk,&si,src); }
+    if(strstr(src,SH_ALL_CASES)){ free(src); break; }   /* a BRX table needs constant buffers: built at the draw (see the pre-build above) */
     if(!v && stage==ST_FS && !getenv("SWR_NO_PREBUILD_INTTEX")){ int nt=si.ntex<32? si.ntex : 32;
       for(int i=0;i<nt;i++){ ShTex* st=&si.tex[i]; if(st->type==1 && st->fetch_only && !st->shadow) vtm|=1u<<i; }
       if(vtm){ nv=2; free(src); g_mp_found--; continue; } }
     if(!v && stage==ST_VS && !getenv("SWR_NO_PREBUILD_INTTEX") && (vtm=vs_guess_int_attrs(src))){ nv=2; free(src); g_mp_found--; continue; }
     { static int dp=-1; if(dp<0) dp=getenv("SWR_DUMP_PREBUILD")!=NULL; if(dp && stage==ST_VS){ char fp[200]; plat_mkdir("captures"); plat_mkdir("captures/pb"); snprintf(fp,sizeof fp,"captures/pb/%016llx_vs.glsl",(unsigned long long)h); FILE* f=fopen(fp,"w"); if(f){ fputs(src,f); fclose(f); } } }
+    if(g_xs){ free(src); g_mp_built++; continue; }   /* extracting: translated and stored, nothing compiled */
     if(stage==ST_VS) src=dlg_vs_xfb(src);
     Sh tmp; memset(&tmp,0,sizeof tmp); tmp.stage=stage; tmp.hash=h; tmp.src=src; u64 key=sh_key(&tmp);
     pack_add_sh(key,&tmp);
@@ -3945,8 +4128,10 @@ static void mem_prebuild_step(void){
     g_mpj[g_mpj_n++]=(MpJob){j,key,stage}; }
     free(mp.code); }
   g_mp_ns+=plat_ns()-t0;
-  if(g_mp_found && g_mp_found==g_mp_built+g_mp_failed+g_mp_claimed && g_mp_logged!=g_mp_found){ g_mp_logged=g_mp_found;
+  if(!g_xs && g_mp_found && g_mp_found==g_mp_built+g_mp_failed+g_mp_claimed && g_mp_logged!=g_mp_found){   /* extracting: its own summary */ g_mp_logged=g_mp_found;
     LOG("shaders: pre-build from GPU memory: %u programs ready (%u from the cache), %u failed; %.0f ms of translating on the GL thread; drawn before the pre-build got to them: %u built by the draw, %u joined a compile in progress (%.0f ms waited)\n",g_mp_built,g_mp_had,g_mp_failed,g_mp_ns/1e6,g_mp_claimed,g_mp_joined,g_mp_wait_ns/1e6); } }
+
+#include "shader_extract.inc"
 
 static FILE* g_rf; static u64 g_rf_t0;
 static u64 g_fr_t0, g_fr_max; static int g_fr_slow; static u64 g_fr_shnew;
@@ -4015,14 +4200,16 @@ static void res_dyn_step(void){
 /* end of frame: was it slow, and where did the time go */
 static u64 g_idle_ns;   /* GPU thread waiting for the game's next piece of work */
 static void frame_stats(void){
-  extern volatile unsigned long long g_glq_wait_ns, g_glq_waits; extern unsigned long long g_glq_wait_max; extern const char* g_glq_wait_what; static u64 l_gw, l_gn, l_idle;
+  extern volatile unsigned long long g_glq_wait_ns, g_glq_waits; extern unsigned long long g_glq_wait_max; extern const char* g_glq_wait_what; static u64 l_gw, l_gn, l_idle, l_shh, l_sht, l_shr, l_sx, l_sgw;
   u64 now=plat_ns(); if(!g_fr_t0){ g_fr_t0=now; memset(g_tm,0,sizeof g_tm); g_fr_shnew=st_sh_new; l_gw=g_glq_wait_ns; l_gn=g_glq_waits; l_idle=g_idle_ns; return; }
   u64 dt=now-g_fr_t0; g_fr_t0=now; if(dt>g_fr_max) g_fr_max=dt;
   static u64 thr; if(!thr){ const char* e=getenv("SWR_SLOW_FRAME_MS"); thr= (e? (u64)atoi(e) : 50)*1000000ull; }   /* 50 ms: low-end PCs should show their drops too */
   if(dt>thr && g_rf && g_fr_slow<300){ g_fr_slow++; u32 pend=__atomic_load_n(&wq_hi.t,__ATOMIC_RELAXED)-__atomic_load_n(&wq_hi.h,__ATOMIC_RELAXED);
-    fprintf(g_rf,"   slow frame %.0f ms at %.2f s (GPU thread: shaders %.0f+%.0f, state %.0f, textures %.0f, buffers %.0f, driver %.0f, present %.0f ms; waiting for the game %.0f ms, for the GL thread %.0f ms in %llu waits, longest %.0f ms in %s) new shaders %llu, queued %u\n",
+    fprintf(g_rf,"   slow frame %.0f ms at %.2f s (GPU thread: shaders %.0f+%.0f, state %.0f, textures %.0f, buffers %.0f, driver %.0f, present %.0f ms; waiting for the game %.0f ms, for the GL thread %.0f ms in %llu waits, longest %.0f ms in %s) new shaders %llu, queued %u; shaders: hashing %.0f, translating %.0f, cached translations %.0f, textures for keys %.0f, GL thread waits %.0f ms\n",
       dt/1e6,(now-g_upl_t0)/1e9,g_tm[TM_SH]/1e6,g_tm[TM_SHREADY]/1e6,g_tm[TM_STATE]/1e6,g_tm[TM_TEX]/1e6,(g_tm[TM_BUF]+g_tm[TM_CB]+g_tm[TM_GB])/1e6,g_tm[TM_DRAW]/1e6,g_tm[TM_SWAP]/1e6,
-      (g_idle_ns-l_idle)/1e6,(g_glq_wait_ns-l_gw)/1e6,(unsigned long long)(g_glq_waits-l_gn),g_glq_wait_max/1e6,g_glq_wait_what? g_glq_wait_what : "-",(unsigned long long)(st_sh_new-g_fr_shnew),pend); }
+      (g_idle_ns-l_idle)/1e6,(g_glq_wait_ns-l_gw)/1e6,(unsigned long long)(g_glq_waits-l_gn),g_glq_wait_max/1e6,g_glq_wait_what? g_glq_wait_what : "-",(unsigned long long)(st_sh_new-g_fr_shnew),pend,
+      (shader_hash_ns-l_shh)/1e6,(shader_translate_ns-l_sht)/1e6,(shader_reuse_ns-l_shr)/1e6,(g_sh_tex_ns-l_sx)/1e6,(g_sh_glw_ns-l_sgw)/1e6); }
+  l_shh=shader_hash_ns; l_sht=shader_translate_ns; l_shr=shader_reuse_ns; l_sx=g_sh_tex_ns; l_sgw=g_sh_glw_ns;
   l_gw=g_glq_wait_ns; l_gn=g_glq_waits; l_idle=g_idle_ns; g_glq_wait_max=0; g_glq_wait_what=NULL;
   rd_swap+=g_tm[TM_SWAP];
   for(int k=0;k<TM_N;k++){ g_tmp[k]+=g_tm[k]; g_tm[k]=0; } g_fr_shnew=st_sh_new;
@@ -4051,7 +4238,8 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
     for(GLint k=0;k<n && gsi;k++){ const char* e=(const char*)gsi(GL_EXTENSIONS,(GLuint)k); if(!e) continue;
       if(!strcmp(e,"GL_KHR_parallel_shader_compile")||!strcmp(e,"GL_ARB_parallel_shader_compile")) g_par=1;
       if(!g_gles && !strcmp(e,"GL_KHR_texture_compression_astc_ldr") && getenv("SWR_ASTC_DRIVER")) g_has_astc=1;   /* desktop drivers emulate it on the GL thread */
-      if(!strcmp(e,"GL_ARB_shader_viewport_layer_array")) vl|=1; if(!strcmp(e,"GL_AMD_vertex_shader_layer")) vl|=2; if(!strcmp(e,"GL_NV_viewport_array2")) vl|=4; }
+      if(!strcmp(e,"GL_ARB_shader_viewport_layer_array")) vl|=1; if(!strcmp(e,"GL_AMD_vertex_shader_layer")) vl|=2; if(!strcmp(e,"GL_NV_viewport_array2")) vl|=4;
+      if(!strcmp(e,"GL_ARB_shader_draw_parameters")) g_has_dp=1; }
     { extern int g_vs_layer_ext; g_vs_layer_ext= g_gles? 0 : (vl&1)? 1 : (vl&2)? 2 : (vl&4)? 3 : 0;
       LOG("gpu: render target layer from the vertex shader: %s\n",g_vs_layer_ext==1? "ARB_shader_viewport_layer_array" : g_vs_layer_ext==2? "AMD_vertex_shader_layer" : g_vs_layer_ext==3? "NV_viewport_array2" : "not available (drawn to layer 0)"); }
     if(!g_gles) LOG("ASTC textures: %s\n",g_has_astc && !getenv("SWR_ASTC_CPU")? "decoded by the GPU (fast, with mipmaps)" : "decoded on the CPU");
@@ -4062,7 +4250,15 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
     LOG("OpenGL limits: textures %d (per stage %d), UBO %d (VS %d, FS %d), uniform locations %d\n",v[0],v[1],v[2],v[3],v[4],v[5]);
     GLint sb[4]={0}; glGetIntegerv(0x90DD,&sb[0]); glGetIntegerv(0x90D6,&sb[1]); glGetIntegerv(0x90DA,&sb[2]); glGetIntegerv(0x90D7,&sb[3]);   /* bindings, VS, FS, GS blocks */
     g_gbuf_max= !g_gles && sb[0]>=48 && sb[1]>=16 && sb[2]>=16? 16 : 8;
-    LOG("OpenGL limits: storage buffers %d bindings (VS %d, FS %d, GS %d): up to %d per draw stage\n",sb[0],sb[1],sb[2],sb[3],g_gbuf_max); }
+    LOG("OpenGL limits: storage buffers %d bindings (VS %d, FS %d, GS %d): up to %d per draw stage\n",sb[0],sb[1],sb[2],sb[3],g_gbuf_max);
+    /* instanced attributes read by the vertex shader (shader.h): radeonsi (Mesa's AMD driver, the Steam Deck's too).
+       Bindings 48-63, above the global buffers'. SWR_INSTANCE_FETCH=0 off, =1 on with any driver */
+    { const char* rn=(const char*)glGetString(GL_RENDERER); const char* e=getenv("SWR_INSTANCE_FETCH");
+      int want= e? atoi(e)!=0 : (rn && strstr(rn,"radeonsi")!=NULL);
+      if(want && !g_gles && g_has_dp && sb[0]>=64 && sb[1]>=4){ g_ia_bind=48; g_vs_ssbo_max= sb[1]<16? sb[1] : 16;
+        if(!ia_selftest()){ g_ia_bind=0; LOG("gpu: instanced vertex attributes keep the hardware divisor (the shader's reading didn't match it)\n"); }
+        else LOG("gpu: instanced vertex attributes are read by the vertex shader (the driver would compile a variant at the first draw)\n"); }
+      else if(want) LOG("gpu: instanced vertex attributes keep the hardware divisor (needs ARB_shader_draw_parameters and 64 storage-buffer bindings)\n"); } }
   if(g_verbose>=2){ typedef void (APIENTRY*DBGCB)(GLDEBUGPROC,const void*); DBGCB f=(DBGCB)backend_gl_proc("glDebugMessageCallback"); if(f){ glEnable(GL_DEBUG_OUTPUT); f(gl_dbg,NULL); } }
   glGenFramebuffers(1,&g_fbo); glGenFramebuffers(1,&g_rfbo); glGenFramebuffers(1,&g_dfbo); glGenVertexArrays(1,&g_vao); glGenVertexArrays(1,&g_scratch_vao); glGenBuffers(32,g_vbuf); glGenBuffers(1,&g_ibuf);
   for(int s=0;s<5;s++) glGenBuffers(18,g_ubuf[s]);
@@ -4084,6 +4280,7 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
   LOG("gpu: texture multi-bind %s, persistent constant ring %s\n",p_bt? "yes" : "no",g_ur_ptr? "yes" : "no");
   warm_load();
   prebuild_shaders();
+  if(g_xs){ g_gl=1; g_gl_ready=1; xs_run(); }   /* --extract-shaders: translate the game files' shaders, then main.c exits */
   FILE*work_trace=NULL;const char*work_path=getenv("SWR_TRACE_GPU_WORK");
   if(work_path&&work_path[0]){work_trace=fopen(work_path,"w");if(work_trace)fprintf(work_trace,"kind,frame,queued_ns,dequeued_ns,finished_ns,queue_ms,execute_ms,cpu_ms\n");}
   unsigned work_trace_rows=0;
@@ -4124,7 +4321,7 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
                 {extern volatile u64 g_fs_read_ns,g_fs_lock_ns,g_fs_open_ns,g_fs_read_calls,g_fs_read_bytes,g_guest_poll_ns,g_guest_poll_calls;
                   static u64 io0,lock0,open0,call0,bytes0,poll0,pcall0;
                   u64 io=g_fs_read_ns,lk=g_fs_lock_ns,op=g_fs_open_ns,n=g_fs_read_calls,by=g_fs_read_bytes,po=g_guest_poll_ns,pn=g_guest_poll_calls;
-                  fprintf(rf,"      asset IO: %llu calls, %.1f MB, %.1f ms total, %.1f ms lock wait, %.1f ms open; main load-group sleeps: %llu / %.1f ms; warmed programs used %u/%u\n",(unsigned long long)(n-call0),(by-bytes0)/1048576.0,(io-io0)/1e6,(lk-lock0)/1e6,(op-open0)/1e6,(unsigned long long)(pn-pcall0),(po-poll0)/1e6,warm_stage_used,warm_stage_count);fprintf(rf,"      translated shader cache: %u reused / %u stored\n",translated_hits,translated_count);{static u64 ha0,tr0,re0,un0;fprintf(rf,"      shader work totals: hash %.2f ms, translate %.2f ms, reuse %.2f ms, uniform query %.2f ms\n",(shader_hash_ns-ha0)/1e6,(shader_translate_ns-tr0)/1e6,(shader_reuse_ns-re0)/1e6,(shader_uniform_ns-un0)/1e6);ha0=shader_hash_ns;tr0=shader_translate_ns;re0=shader_reuse_ns;un0=shader_uniform_ns;}{static u64 na0,nb0,nw0;fprintf(rf,"      GL object names: %llu allocated, %llu queue round trips, %.2f ms waiting\n",(unsigned long long)(name_allocations-na0),(unsigned long long)(name_batches-nb0),(name_wait_ns-nw0)/1e6);na0=name_allocations;nb0=name_batches;nw0=name_wait_ns;}
+                  fprintf(rf,"      asset IO: %llu calls, %.1f MB, %.1f ms total, %.1f ms lock wait, %.1f ms open; main load-group sleeps: %llu / %.1f ms; warmed programs used %u/%u\n",(unsigned long long)(n-call0),(by-bytes0)/1048576.0,(io-io0)/1e6,(lk-lock0)/1e6,(op-open0)/1e6,(unsigned long long)(pn-pcall0),(po-poll0)/1e6,warm_stage_used,warm_stage_count);fprintf(rf,"      translated shader cache: %u reused / %u stored, %u of them read from the extracted shaders\n",translated_hits,translated_count,g_xs_loaded);{static u64 ha0,tr0,re0,un0;fprintf(rf,"      shader work totals: hash %.2f ms, translate %.2f ms, reuse %.2f ms, uniform query %.2f ms\n",(shader_hash_ns-ha0)/1e6,(shader_translate_ns-tr0)/1e6,(shader_reuse_ns-re0)/1e6,(shader_uniform_ns-un0)/1e6);ha0=shader_hash_ns;tr0=shader_translate_ns;re0=shader_reuse_ns;un0=shader_uniform_ns;}{static u64 na0,nb0,nw0;fprintf(rf,"      GL object names: %llu allocated, %llu queue round trips, %.2f ms waiting\n",(unsigned long long)(name_allocations-na0),(unsigned long long)(name_batches-nb0),(name_wait_ns-nw0)/1e6);na0=name_allocations;nb0=name_batches;nw0=name_wait_ns;}
                   {static u64 previous[5]; double elapsed[5]; extern int g_frames,g_opt_fps; static int previous_presented; int presented=g_frames; fprintf(rf,"      frame cap: active fps_limit=%d, guest presents=%d, GPU presents=%llu in %.3f seconds\n",g_opt_fps,presented-previous_presented,(unsigned long long)frn,dtn/1e9); previous_presented=presented; {static u64 sc0,sn0;fprintf(rf,"      sampler name requests: %llu calls, %.2f ms\n",(unsigned long long)(sampler_query_calls-sc0),(sampler_query_ns-sn0)/1e6);sc0=sampler_query_calls;sn0=sampler_query_ns;} {static u64 last_total,last_names,last_storage,last_calls;fprintf(rf,"      texture creation: %llu objects, %.2f ms total, %.2f names/bind, %.2f storage submission\n",(unsigned long long)(tex_creation_calls-last_calls),(tex_creation_ns-last_total)/1e6,(tex_creation_names_ns-last_names)/1e6,(tex_creation_storage_ns-last_storage)/1e6);last_total=tex_creation_ns;last_names=tex_creation_names_ns;last_storage=tex_creation_storage_ns;last_calls=tex_creation_calls;} {static u64 previous_allocations;fprintf(rf,"      upload scratch: %llu allocation calls, %.1f MB retained\n",(unsigned long long)(upload_allocations-previous_allocations),(upload_linear.capacity+upload_source.capacity+upload_decoded.capacity)/1048576.0);previous_allocations=upload_allocations;} for(int j=0;j<5;j++){elapsed[j]=(tex_stage_totals[j]-previous[j])/1e6; previous[j]=tex_stage_totals[j];} fprintf(rf,"      texture upload totals: %.2f ms, read %.2f, unpack %.2f, decode %.2f, driver %.2f\n",elapsed[0],elapsed[1],elapsed[2],elapsed[3],elapsed[4]);}
                   io0=io;lock0=lk;open0=op;call0=n;bytes0=by;poll0=po;pcall0=pn;}
                 { static u64 l_lg, l_lns; u64 ng=st_lsfg_gen-l_lg; if(ng){ fprintf(rf,"      frame generation (LSFG): +%llu frames -> %.1f FPS on screen, %.1f ms of GPU thread per generated frame\n",

@@ -1,6 +1,8 @@
-# Metroid Prime 4 Recomp — native Linux build (AppImage)
+# Metroid Prime 4 Recomp
 
-A native PC build of **your own copy** of *Metroid Prime 4: Beyond* for Linux, packaged as a single AppImage. It is built
+<a href="https://recomplauncher.com/game/mp4-recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
+A native Linux build of **your own copy** of *Metroid Prime 4: Beyond*, packaged as a single AppImage. It is built
 on the SwitchRecomp runtime by MZ Labs: the game's Switch code is recompiled ahead of time into a native Linux library on your machine, and the
 Switch GPU's work is translated to OpenGL 4.6.
 
@@ -21,6 +23,7 @@ Everything that changed is listed below.
 - [Install and play](#install-and-play)
 - [Saves](#saves)
 - [Controls and the in-game menu](#controls-and-the-in-game-menu)
+- [Cheat support](#cheat-support)
 - [Performance on the test machine](#performance-on-the-test-machine)
 - [What changed](#what-changed)
   - [Rendering and visual fixes](#rendering-and-visual-fixes)
@@ -42,7 +45,7 @@ Everything that changed is listed below.
 
 ## Requirements
 
-- **Linux, any x86-64 CPU** (Steam Deck included), glibc 2.38 or newer. X11, or Wayland through XWayland.
+- **Linux, any x86-64 CPU** (Steam Deck included), glibc 2.35 or newer. X11, or Wayland through XWayland.
 - **GPU:** an OpenGL 4.3+ driver (Mesa or NVIDIA). Developed and tested on an **AMD Radeon RX 9070 XT** with Mesa 26.2
   (radeonsi).
 - **SDL2** (controllers and audio) and **zlib**, which most distributions already ship.
@@ -62,6 +65,27 @@ Everything that changed is listed below.
 
 ## Install and play
 
+### Windows
+
+1. Download `MetroidPrime4Recomp-PC-vYYYY.MM.DD.HHMM.zip` from [releases](../../releases/latest) and extract it anywhere with
+   room, for example `D:\Games\`. You get a `Metroid Prime 4 Beyond` folder.
+2. Run **`Metroid Prime 4 Beyond.exe`** in it.
+3. **First run:** the setup screen asks for your game (its `.xci` / `.nsp` file, or an extracted folder) and the update
+   (its `.nsp`, or an extracted folder). Press **Start Setup**: it verifies the files, copies them into the game folder
+   and compiles the game with the bundled GCC (a few minutes on a fast CPU).
+4. Press **Play**. The first launch builds shaders in the background; later launches load them from the cache.
+
+Everything stays in the game folder, next to the EXE:
+
+| Path | What |
+|---|---|
+| `Metroid Prime 4 Beyond.ini` | settings, rewritten with every option explained on the first start |
+| `Metroid Prime 4 Beyond_data\` | the installed game data, saves, cheats and mods |
+| `shader_cache\` | compiled shaders |
+| `Metroid Prime 4 Beyond.log`, `setup.log` | logs for bug reports |
+
+### Linux (AppImage)
+
 1. Download `Metroid_Prime_4_Recomp-x86_64.AppImage` from the release and make it executable:
 
    ```bash
@@ -80,10 +104,25 @@ Everything that changed is listed below.
    into the install folder and compiles the game with the bundled GCC (a few minutes on a fast CPU).
 4. Press **Play**. The first launch builds shaders in the background; later launches load them from the cache.
 
-Everything is installed to `~/.local/share/MetroidPrime4Recomp` (set `MP4_RECOMP_HOME` to use another folder). An
-install from an earlier build in `~/.local/share/MetroidBeyondRecomp` is moved there on the first start, saves and
-shader caches included.
-Settings are in `Metroid Prime 4 Beyond.ini` there, rewritten with every option explained on the first start.
+Everything is installed to `~/.local/share/MetroidPrime4Recomp`. An install from an earlier build in
+`~/.local/share/MetroidBeyondRecomp` is moved there on the first start, saves and shader caches included.
+
+**Installing somewhere else (an SD card):** start the AppImage once with `--install` and a folder. The game goes into a
+`MetroidPrime4Recomp` folder there, and the choice is remembered, so later starts (from Steam, the app menu, or after
+an update) need no option:
+
+```bash
+./Metroid_Prime_4_Recomp-x86_64.AppImage --install /run/media/deck/YOUR-SD-CARD
+```
+
+On a Steam Deck the SD card is a folder in `/run/media/deck/` (`/run/media/mmcblk0p1` on older SteamOS). You can also
+put `--install /run/media/deck/YOUR-SD-CARD` in the game's **Properties > Launch Options** in Steam. The folder must be
+on a drive formatted by SteamOS (ext4): setup refuses FAT32 (no files over 4 GB) and drives that can't run programs
+(exFAT or NTFS without file permissions). `--install` alone prints where the game is installed, and
+`--install default` goes back to `~/.local/share/MetroidPrime4Recomp`. An earlier install isn't moved for you: to keep
+it (and its saves), move everything in its folder into the new one before setting up again. `MP4_RECOMP_HOME`, if set,
+names the game folder directly and overrides `--install`.
+Settings are in `Metroid Prime 4 Beyond.ini` in the game folder, rewritten with every option explained on the first start.
 
 **Updates:** the Play screen checks this project's latest release when it opens (its UPDATES section, further down, also has
 a CHECK button and the setting to turn it off). When there is a newer build it offers UPDATE: the new AppImage is downloaded next to the one
@@ -91,7 +130,18 @@ you started, checked against its SHA-256 and put in its place, and the launcher 
 kept as `<name>.previous` (UNDO puts it back). If the update changed the recompiler, the Play screen asks to rebuild
 the game code (a few minutes). Downloads use the system's libcurl (the `curl` package). With `skip_launcher=1` the
 check happens when you open the Play screen (`--launcher`). Builds before 2026-11-04 have no updater: download that
-release once by hand.
+release once by hand. The Windows build checks the same way: it downloads `update-<version>.zip` and `update.txt` from this
+repository's latest release, checks each file's size and SHA-256 and puts the new files in place.
+
+### RecompLauncher
+
+[RecompLauncher](https://recomplauncher.com/game/mp4-recomp) installs and updates the game from these releases, on Windows
+and Linux. It asks for your game file, the update and your `prod.keys`, builds the game in its own folder, shows the main
+settings on the game's page and starts the game straight away; its own updates replace the Play screen's. What it does is
+in `recomplauncher.json`, which every release carries (next to the EXE, and inside the AppImage). The build is the same
+setup as the Play screen's, run with no window: `"Metroid Prime 4 Beyond" --prepare --base GAME [--update UPDATE]
+[--keys prod.keys]` prints `progress <0-1> <text>` lines and exits with 0 once the game is built. With the game already
+installed (a new release whose recompiler changed) it rebuilds from the installed game files.
 
 ## Saves
 
@@ -109,10 +159,63 @@ downloaded to a PC.
 ## Controls and the in-game menu
 
 - Controllers work through SDL2 (tested with an Xbox Series X controller; **ZL is the left trigger**).
-- Keyboard: WASD to move, **1** = ZL, **3** = ZR.
+- **Mouse and keyboard** work together with a controller, on Linux and Windows. The defaults follow PrimeHack:
+
+  | Action | Key or button |
+  |---|---|
+  | Move (left stick) | **W A S D**, or **arrow keys** |
+  | Camera (right stick) | **the mouse**, or **I J K L** |
+  | Fire, charge, interact (A) | **left click**, or **Enter** |
+  | Lock on, grapple, scan (ZL) | **right click**, or **Shift** |
+  | Secondary weapon (R) | **middle click**, or **F** |
+  | Jump, dodge (B) | **Space** |
+  | Morph ball (Y) | **Ctrl** |
+  | Visors, spring ball (X) | **E**, or **Alt** |
+  | L | **Q** |
+  | D-pad right, left, up, down | **1**, **2**, **3**, **4** |
+  | + | **R** |
+  | - (pause: the game's own menu) | **Esc**, **Tab**, or **`** |
+
+  While you play, the cursor is hidden and kept in the window. Opening the in-game menu (F1) or switching to another
+  window frees it. The menu's **CONTROLS** page rebinds every button: select one, then press a key for it (Shift,
+  Ctrl or Alt held with it make a chord such as `Shift+1`; pressing a key the button already has takes it off). The
+  same page has the mouse buttons and the mouse settings: mouse look on or off, sensitivity, invert up and down, and
+  the starting push (how far the stick is pushed by the smallest mouse movement, past the game's dead zone).
+  In the `.ini`, `[Input]` has a `key_<button>=` line per button (`key_a=Enter`, `key_dpad_right=1, Shift+F`, `-` for
+  none), and `mouse_buttons` sets what the left, right, middle, back and forward buttons press (default
+  `a,zl,r,-,-`, `-` for nothing). On Windows with `fast_forward=1`, **Tab** toggles fast forward instead.
+  **Esc** doesn't quit: close the window, or use QUIT GAME in the F1 menu.
+- **1:1 mouse aim** (the mouse turns the first-person camera by a fixed angle, like a PC shooter) runs inside the game's
+  motion-control aiming, so it needs the game's own **Settings > Controls > Camera > Enable Motion Controls** turned on.
+  With it off the mouse moves the right stick instead. Mouse movement reaches the game on every frame at any frame
+  rate (`SWR_MOUSE_POLL_60=1` brings back the old 60-a-second updates, which made aiming above 60 fps feel like 60).
 - **F1** or the Home / Guide button opens the in-game menu (settings, cheats, FOV, upscaling).
 - **F3** saves a screenshot to `captures/`, **F4** toggles the 60 fps limit, **F5** writes a frame trace for bug
   reports, **F11** toggles fullscreen.
+
+## Cheat support
+
+Cheats are off by default and need the **Cheat codes** switch left on. Open them on the launcher's **Gameplay** page
+(scroll down) or on the **Cheats** page of the in-game menu (F1 or the Home / Guide button). Changes apply while the
+game is running.
+
+**Built-in cheats** for game build `8275FBE1EC5191C2`:
+
+| Group | Cheats |
+|---|---|
+| Ammo | Missiles, Super shots, Large shots and Power Bombs don't decrease; ammo and bike boost don't decrease; infinite elemental ammo; use any elemental shot; more green crystals (hold ZL while depositing) |
+| Samus | Infinite health; infinite jumps; speed booster (hold B to go faster); walk through walls (hold L for the other way); freeze the Flare Pool escape timer |
+| Combat | One-hit kills, bosses included; two-hit kills, not bosses; allies at full health; allies can't go down |
+
+The **Green Energy 10x** option is on the same page.
+
+Some of these are still being tested. Walk through walls can leave you stuck, so keep a separate save before using it.
+
+**Your own cheat files** use the Atmosphere (dmnt) format, so existing files work as they are. On Windows put them at
+`Metroid Prime 4 Beyond_data\cheats\8275FBE1EC5191C2.txt` in the game folder; on Linux at
+`~/.local/share/MetroidPrime4Recomp/Metroid Prime 4 Beyond_data/cheats/8275FBE1EC5191C2.txt`. Then turn each cheat on
+in the in-game menu. Cheats that change game data work. Cheats that patch ARM instructions have no effect, because the
+game's code is recompiled.
 
 ## Performance on the test machine
 
@@ -206,6 +309,16 @@ from the same save), traced to a root cause and checked again in the game.
 
 ### Shaders
 
+- **Extract shaders (Linux, Advanced > Shaders > EXTRACT).** Reads your own game files and translates every shader in
+  them ahead of time, with a progress dialog. The game keeps most of its shaders packed inside its area files; the
+  extraction finds all 68,404 of them and saves the 38,178 translations that don't depend on the game's running state to
+  `shader_cache/extracted_v<version>.bin` (131 MB). The game reads only that file's index at start and a translation the
+  first time it needs it. It takes about 2 minutes on a Ryzen 9 7900X3D with an NVMe drive (it reads all 27 GB of the
+  game's files once; expect longer on a Steam Deck or an SD card) and needs `libzstd` (the `zstd` package). Nothing is
+  compiled: the graphics driver still compiles each shader in the background when an area loads it. The gain is small:
+  in the Ice Belt area-load test the pre-build's translating time fell from 1.26 s to 0.70 s, and the stutter was the
+  same within measurement noise. Extract again after an update that changes the shader translator (the old file is
+  removed then).
 - **Shaders built before the game draws with them.** The game unpacks its shaders into GPU memory when an area loads; a
   scanner thread finds them, the GL thread translates a few per frame, and compile threads build them so they're ready
   before the first draw.
@@ -240,6 +353,9 @@ from the same save), traced to a root cause and checked again in the game.
   - the scan counter's write-back copied 7.5 KB of GPU data over live game memory every frame, rolling it back; only the
     words the GPU actually changed are written back now.
 - **ZL lock-on** confirmed working (left trigger past about a quarter).
+- **Hard difficulty unlocked from the start.** On the Switch, Hard only opens after you finish the game. Setup now
+  applies a one-line patch (`beyond/beyond_patches.json`) so the difficulty screen reads that unlock flag as set. If
+  you already ran setup, run it again to get the patch.
 
 ### Audio
 
@@ -273,12 +389,32 @@ from the same save), traced to a root cause and checked again in the game.
   machine's, which had made it need AVX-512 and glibc 2.43 ("CPU ISA level is lower than required" on a Steam Deck).
 - Cheats in Atmosphere / dmnt format, toggled per cheat in the in-game menu.
 - AMD FidelityFX FSR 1 upscaling with a sharpness slider.
+- **AMD FSR 3.1 frame generation** (Windows, `renderer=vulkan_native`, `[Graphics] fsr_frame_generation=1`): one
+  generated frame between each pair the game renders, on any GPU with Vulkan 1.3. AMD's two signed DLLs are not part
+  of the release: the launcher's Graphics page has a **Download AMD FSR frame generation** button that fetches them
+  from AMD's FidelityFX SDK on GitHub (v2.4.0, size and SHA-256 checked). Limits for now: the HUD is generated along
+  with the scene (no HUD-less image yet), it is off with HDR, and it pauses while the in-game menu is open and on
+  screens without a 3D scene.
+- **NVIDIA DLSS download**: the launcher's Graphics page has a **Download NVIDIA DLSS** button that fetches
+  `nvngx_dlss.dll` from NVIDIA's DLSS repository on GitHub (v310.9.16, size and SHA-256 checked) for DLAA
+  (`[Graphics] dlss=1`, RTX cards).
+- Launcher themes (Display page, LAUNCHER LOOK): Beyond, Amber visor, High contrast, or your own `theme.ini` next to
+  the game (`accent=#RRGGBB` lines; the page shows the text contrast it gives). The in-game menu follows the theme.
+  **Reduce motion** stops the background rings and the progress-bar stripes.
+- The setup screen shows the free space on the game folder's drive beside the 30 GB it needs, and gives the Windows
+  key folder (`%USERPROFILE%\.switch`) on Windows.
 
 ### Diagnostics and testing tools
 
 - **Input recording and replay:** every session records controller input to `input_record.csv`; `SWR_TEST_SCRIPT`
   replays it frame by frame, with `SWR_TEST_CAPTURE_FRAMES` / `SWR_TEST_CAPTURE_PREFIX` for frame captures and
-  `SWR_TEST_EXIT_FRAME` to stop. This is how most bugs above were reproduced without the player.
+  `SWR_TEST_EXIT_FRAME` to stop. This is how most bugs above were reproduced without the player. A replay never takes
+  the mouse pointer.
+- **Mouse aim per frame** (Linux): `SWR_TEST_MOUSE_HZ=1000` (from guest frame `SWR_TEST_MOUSE_FROM`, where the replay's
+  input stops) sends the window that many one-count mouse movements a second and logs, each second, the game's look
+  updates and how many found no new movement. `SWR_TEST_ROWS=FROM,TO,PATH` writes the window's middle row of pixels for
+  every frame in that range, cheap enough to keep the frame rate, so the sideways shift from frame to frame shows on
+  which frames the camera turned.
 - **Frame traces** (F5, or `SWR_TRACE=<frame>`): every draw with its shaders, textures (including the raw descriptor
   words), buffers and a render-target snapshot.
 - **`SWR_SHADER_OVERRIDE_DIR=dir`** compiles `dir/<hash>_vs.glsl` (or `_fs`, `_gs`) instead of the translation, to test a
@@ -295,17 +431,18 @@ from the same save), traced to a root cause and checked again in the game.
 
 ## Known issues
 
-- **Driver shader-variant compiles (AMD/radeonsi).** The first time a shader program is drawn, radeonsi builds the
-  machine-code variant that draw needs, on the thread that runs the draw, 25–30 ms for big shaders, and doesn't keep it
-  in its disk cache. This is now the main source of remaining hitches: a few per area, mostly as it loads in. It often
-  surfaces in the log as a slow `glTexSubImage2D`, but the upload isn't the cause. Not fixable from the game side so
-  far.
+- **Driver shader-variant compiles (AMD/radeonsi).** radeonsi compiled a separate version of every vertex shader that
+  reads per-instance data, on the drawing thread and without caching it (25–40 ms each, on every launch). Those shaders
+  now read that data themselves, which removed most of the area-change hitches (16 slow frames to 2 in the Ice Belt
+  test); `SWR_INSTANCE_FETCH=0` turns this off. A first launch after updating still shows some objects a moment late
+  while the new versions compile once.
 - **First visit to a new area** can still compile a handful of shaders the game loads moments before drawing them.
 - **Loading a save** freezes for about 0.5 s while the lighting volumes upload.
 - **The FOV slider** has no effect yet (the camera address for this build hasn't been found).
 - **Not modelled yet:** a filter effect on two audio submixes and an aux effect, so a few sounds may be clearer than
   intended.
-- **Windows** is inherited from the upstream project and untested.
+- **Windows:** the release's Windows build is made by GitHub Actions from this repository. The Windows work comes from
+  a contributor (pull request #13), who played it on Windows; this fork's maintainer tests on Linux only.
 - The rainbow screen after opening a door is believed fixed (see above) but wasn't reproduced directly.
 
 ## Troubleshooting
@@ -329,6 +466,8 @@ Environment variables for testing and for turning individual fixes off if one ev
 | `SWR_NO_BRX_STANDIN=1` | compile indirect-branch shaders at the draw instead of using the pre-built stand-in |
 | `SWR_NO_SCAN_WAKE=1` | scanner keeps its fixed schedule |
 | `SWR_NO_MEM_PREBUILD=1` | turn the shader pre-build off |
+| `SWR_INSTANCE_FETCH=0` | let the driver fetch per-instance vertex data (radeonsi; the old path) |
+| `SWR_MOUSE_POLL_60=1` | mouse aim gets the mouse's movement with the 60 Hz input poll (the old path) |
 | `SWR_NO_PREBUILD_INTTEX=1` | pre-build plain variants only |
 | `SWR_NO_NAN_GUARD=1` | keep NaN pixel outputs |
 | `SWR_ASTC_SYNC=1` | decode ASTC on the GPU thread |
@@ -353,13 +492,74 @@ UTC build time, its SHA-256 and the ID of the recompiler it brings); `bash linux
 to the latest release (or TAG), which is what the launcher's updater reads. To run from the source tree without
 the AppImage instead: `bash linux/setup_game.sh GAME_FOLDER [UPDATE_FOLDER]`, then `bash linux/run.sh`.
 
+### Windows
+
+You need a 64-bit GCC (MinGW-w64), Python 3 and glslang:
+
+- **GCC:** [MSYS2](https://www.msys2.org) with its UCRT64 compiler (`pacman -S mingw-w64-ucrt-x86_64-gcc`, then add
+  `C:\msys64\ucrt64\bin` to `PATH`), or [winlibs](https://winlibs.com) GCC 14.2.0 (UCRT, POSIX threads, x64) unpacked
+  into `gcc\` in the repository. Releases are built with the winlibs one.
+- **Python 3:** any Python 3 on `PATH` or the `py` launcher, or the Python 3.12 embeddable package in `python\`.
+- **glslang:** from the [Vulkan SDK](https://vulkan.lunarg.com) (found through `VULKAN_SDK`), on `PATH`, or named with
+  `set GLSLANG=C:\path\to\glslang.exe`.
+
+All four can be fetched at their pinned versions instead (winlibs GCC 14.2.0, Python 3.12, glslang 16.6.0, SDL2), each
+checked by SHA-256, into the folders `build.bat` looks in:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\get_tools.ps1
+$env:GLSLANG = "$PWD\third_party\glslang\bin\glslang.exe"
+```
+
+Then:
+
+```bat
+build.bat
+```
+
+This builds `bin\runtime_win64_win32.exe`. To set the game up from the source tree, copy it next to where the game
+should live as `Metroid Prime 4 Beyond.exe`, then start it with the recompiler pointed at the repository and a GCC for
+the game code:
+
+```bat
+set SWR_RECOMPILER=C:\path\to\mp4-recomp
+set CC=C:\msys64\ucrt64\bin\gcc.exe
+"Metroid Prime 4 Beyond.exe"
+```
+
+The setup screen then works as on Linux: choose your `.xci` / `.nsp` and the update `.nsp` (with `prod.keys` in
+`%USERPROFILE%\.switch` or where Ryujinx or yuzu keep it), or extracted folders. `SWR_PYTHON` names the Python to use
+when `python.exe` on `PATH` isn't the one you want.
+
+### Windows release
+
+`build.bat release X.Y.Z` builds the runtime and packs `release\X.Y.Z\`: the game folder, the zip players download,
+`update-X.Y.Z.zip` and `update.txt` for the Play screen's updater.
+
+The Windows build in a release is made by GitHub Actions: **Actions > Windows release > Run workflow** (optionally with
+the release's tag; the latest release by default). [.github/workflows/release.yml](.github/workflows/release.yml) fetches
+the pinned toolchain with `windows/get_tools.ps1`, runs `build.bat release` with the build's UTC time as the version
+(`YYYY.MM.DD.HHMM`, as the AppImage's) and adds the three files to that release, next to the Linux AppImage. `update.txt`
+names the release's tag (`SWR_RELEASE_TAG`), so installed copies find `update-<version>.zip` there.
+
+`build.bat release X.Y.Z` also packs a release folder in `release\`. It needs the pinned toolchain in `gcc\` and
+`python\` (both go into the release, so players need nothing installed) and `redist\zlib1.dll` and `redist\SDL2.dll`.
+
 ## Credits
 
 - **yozander2009-stack** and contributors: the recompiled runtime and launcher this port is built from
 - **MZ Labs**: SwitchRecomp (Apache-2.0); "SwitchRecomp by MZ Labs" and NOTICE.txt must be kept
 - **ScarletNX**: the native Vulkan renderer (GPL-3.0)
-- **AMD**: FidelityFX Super Resolution 1 (MIT)
+- **AMD**: FidelityFX Super Resolution 1 (MIT); FidelityFX SDK 2.4.0 API headers (MIT) for FSR 3.1 frame
+  generation, whose DLLs are downloaded from AMD at the player's request
+- **NVIDIA**: DLSS, downloaded from NVIDIA at the player's request (`nvngx_dlss.dll` is not part of the release)
+- **melos444**: the [Green Energy 10x](https://gamebanana.com/mods/734159) mod that the Gameplay option of that name is based on
+- **Gamerjin**, **Luffysan** and **ZiT866**: the [cheat research on GBAtemp](https://gbatemp.net/threads/metroid-prime-4-beyond-010019a01e2f2000.677778/) that the built-in cheats are based on
+- **PlagueDrRiess**: the depth-target readback work in the renderer (read back only the part a DMA copy needs, and the
+  scan visor's reticle depth straight from the scaled buffer), ported here from the Windows fork of this project
 - **Dear ImGui** (MIT), libvpx and OpenH264 (BSD), SDL2 and zlib (zlib licence)
+- **melos444**: the [Green Energy 10x](https://gamebanana.com/mods/734159) mod that the Gameplay option of that name is based on
+- **Gamerjin**, **Luffysan** and **ZiT866**: the [cheat research on GBAtemp](https://gbatemp.net/threads/metroid-prime-4-beyond-010019a01e2f2000.677778/) that the built-in cheats are based on
 - **Claude** (Anthropic): AI pair programmer for this fork's changes
 - Program icon: [Metroid icon created by Smashicons - Flaticon](https://www.flaticon.com/free-icons/metroid)
 
@@ -372,3 +572,5 @@ Apache-2.0; Apache-2.0 and MIT code is GPL-3.0-compatible). The licence texts ar
 
 *Metroid Prime 4: Beyond* is © Nintendo. This project is not affiliated with or endorsed by
 Nintendo.
+
+[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/1366-metroid-prime-4-beyond/) [![Listed on Decomp Buddy](https://decompbuddy.com/badge.svg)](https://decompbuddy.com/games/metroid-prime-4-beyond-mp4-recomp-nintendo-switch)

@@ -14,8 +14,6 @@ static char g_script[1024];
 static u64 keys_held;
 extern int gl_frontend_available;
 
-/* [Input] mouse_buttons: the game mouse (free aim, buttons) is the Windows backend's only; nothing to re-parse here */
-void mouse_map_reset(void){}
 void backend_ini(const char* k, const char* v){
   if(!strcmp(k,"seconds")) g_seconds=atoi(v);
   else if(!strcmp(k,"frames")) g_maxframes=atoi(v);
@@ -72,6 +70,9 @@ static u64 keymap(KeySym k){
     case XK_Return: return 1ull<<10; /* + */ case XK_BackSpace: return 1ull<<11; /* - */
     case XK_Left: return 1ull<<12; case XK_Up: return 1ull<<13; case XK_Right: return 1ull<<14; case XK_Down: return 1ull<<15; }
   return 0; }
+
+/* the main loop between its 60 Hz passes (rt.h) */
+void video_wait_until(u64 deadline){ u64 now=plat_ns(); if(deadline>now) plat_sleep_ns((i64)(deadline-now)); }
 
 void video_poll(void){
   while(XPending(dpy)){ XEvent e; XNextEvent(dpy,&e);
