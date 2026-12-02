@@ -123,7 +123,7 @@ def gen_module(prog, mods, npdm, outdir, title, chunk_instrs, say):
         for l in sorted(f.leaders): ents.append((l, f.name))
     names = sorted({f.name for f in funcs.values()})
     idx = {n: i for i, n in enumerate(names)}
-    L = ['#include "cpu.h"', '#include "cpu_helpers.c"']
+    L = ['#include "cpu.h"', '#include "cpu_helpers.c"', '#include "korri_identity.h"', 'SWR_EXPORT const char korri_mp4_identity[] __attribute__((used,section(".korri.mp4"))) = KORRI_SOURCE_ID;']
     L += ['void %s(CPU* RESTRICT c, u64 e);' % n for n in names]
     L.append(codegen.gen_interp(step_mode=False))
     L.append('GuestFn swr_interp_entry;')
@@ -141,6 +141,10 @@ def gen_module(prog, mods, npdm, outdir, title, chunk_instrs, say):
     L.append('static const SwrModInfo MODS[%d]={%s};' % (len(mods), ','.join(mi)))
     lo = min(m.base + m.text[0] for m in mods); hi = max(m.base + m.text[0] + m.text[1] for m in mods)
     np_ = nxloader.parse_npdm(npdm)
+    main_module = next((m for m in mods if m.name == 'main'), None)
+    if (np_['title_id'] != 0x010019A01E2F2000 or main_module is None or
+            main_module.build_id[:20].hex().upper() != '8275FBE1EC5191C279F3A943AD8524F4BAB087A3'):
+        raise SystemExit('This managed producer accepts only the pinned MP4 main build and program')
     L.append('''typedef struct SwrModule { u32 abi; u32 nmods; const SwrModInfo* mods; u32 nentries; const u64* entry_addr; const GuestFn* entry_fn;
   GuestFn interp; u64 code_lo, code_hi; const char* title; u64 title_id; u32 main_stack, main_prio, main_core;
   void (*init)(const RtAPI* rt); u64 (*step)(CPU* c, u32 w, u64 pc); } SwrModule;''')
@@ -160,7 +164,15 @@ def gen_module(prog, mods, npdm, outdir, title, chunk_instrs, say):
     return files
 
 
+def require_korri_compiler(cc, target_win):
+    expected = open(os.path.join(RT, 'korri_compiler'), encoding='utf-8').read().strip()
+    actual = shutil.which(cc) if not os.path.dirname(cc) else os.path.abspath(cc)
+    if target_win or not actual or os.path.realpath(actual) != os.path.realpath(expected):
+        raise SystemExit('Use the exact x86_64 Linux compiler from prepare-mp4 --build-info')
+
+
 def compile_all(files, cc, opt, outdir, target_win, jobs, say, extra_flags=()):
+    require_korri_compiler(cc, target_win)
     objs = []
     base = [cc]
     if is_tcc(cc):
@@ -206,6 +218,7 @@ def compile_all(files, cc, opt, outdir, target_win, jobs, say, extra_flags=()):
 
 
 def link_module(objs, cc, out, target_win, say):
+    require_korri_compiler(cc, target_win)
     # big games have hundreds of objects and windows caps command lines at ~32K, so use an @rsp file
     # (gcc and tcc both take it) with short relative names
     bdir = os.path.dirname(os.path.abspath(objs[0])) if objs else '.'

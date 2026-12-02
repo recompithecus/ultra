@@ -5,6 +5,7 @@
    and SD card mapped to normal folders. */
 #include "rt.h"
 #include <ctype.h>
+extern char g_korri_savedir[1024];
 
 #define FS_NOTFOUND RC(2,1)
 #define FS_EXISTS   RC(2,2)
@@ -416,16 +417,16 @@ static int fsp_disp(SvcObj* o, IpcCtx* c){
   char p[1200];
   switch(c->cmd){
     case 1: return 0;
-    case 18: snprintf(p,sizeof p,"%ssdmc",g_datadir); out_obj(c,hostfs_new(p)); return 0;
+    case 18: snprintf(p,sizeof p,"%ssdmc",g_korri_savedir); out_obj(c,hostfs_new(p)); return 0;
     case 51: case 52: case 53: {
       /* in: u8 space, pad[7], then attr = { u64 program_id, uid[16], u64 system_save_id, u8 type, u8 rank, u16 index } */
       u8 type=in8(c,8+0x20);
       /* System 0, Account 1, Bcat 2, Device 3, Temporary 4, Cache 5, SystemBcat 6 */
       const char* kind= type==1? "user" : (type==2||type==6)? "bcat" : type==3? "device" : type==5? "cache" : type==0? "system" : "temp";
-      snprintf(p,sizeof p,"%ssave/%s",g_datadir,kind);
+      snprintf(p,sizeof p,"%ssave/%s",g_korri_savedir,kind);
       /* older builds read the type from the wrong offset and kept every save in save/system:
          the first time an account or device save is opened, start it from a copy of that folder */
-      if((type==1 || type==3) && !plat_is_dir(p)){ char old[1200]; snprintf(old,sizeof old,"%ssave/system",g_datadir);
+      if((type==1 || type==3) && !plat_is_dir(p)){ char old[1200]; snprintf(old,sizeof old,"%ssave/system",g_korri_savedir);
         if(plat_is_dir(old)){ LOG("fs: copying %s to %s (save folders are now separated by type)\n",old,p); copy_tree(old,p); } }
       out_obj(c,hostfs_new(p)); return 0; }
     case 22: case 23: case 25: case 26: case 27: case 28: case 32: case 33: case 34: case 35: case 36: case 37: return 0;

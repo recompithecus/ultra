@@ -5,6 +5,8 @@
 /* startup: load GAME_code.dll/.so, set up memory + services + main thread, then run the frontend
    loop (window, input, vsync). */
 #include "rt.h"
+#include "korri_identity.h"
+char g_korri_savedir[1024];
 #include <sys/stat.h>
 
 const SwrModule* g_mod;
@@ -593,12 +595,17 @@ static int load_code(void){
 #else
   snprintf(p,sizeof p,"%s%s_code.so",g_exedir,g_exename);
 #endif
+  const char* code=getenv("KORRI_MP4_CODE");
+  if(!code || strlen(code)>=sizeof p) return -1;
+  strcpy(p,code);
   void* h=plat_dl_open(p);
   if(!h){
 #if !defined(_WIN32)
     extern char* dlerror(void); WARN("dlopen: %s\n",dlerror());
 #endif
     WARN("Cannot find the recompiled code: %s\n",p); return -1; }
+  const char* identity=(const char*)plat_dl_sym(h,"korri_mp4_identity");
+  if(!identity || strcmp(identity,KORRI_SOURCE_ID)){ WARN("MP4 source/compiler identity mismatch\n"); return -1; }
   ModFn f=(ModFn)plat_dl_sym(h,"swr_module"); if(!f){ WARN("%s is not a SwitchRecomp module\n",p); return -1; }
 #if defined(_WIN32)
   { /* tell gcc from tcc builds by the PE linker version (ld 2.x vs tcc 6.0). tcc code is a lot slower */
@@ -717,9 +724,17 @@ static void split_path(const char* argv0){
 }
 
 int swr_main(int argc, char** argv){
-  /* setup's game-file reader (nxextract.c): an .xci / .nsp to exefs + romfs folders, then exit */
-  if(argc>1 && !strcmp(argv[1],"--nx-extract")){ extern int nx_extract_main(int,char**); return nx_extract_main(argc-1,argv+1); }
-  split_path(argv[0]);
+  /* Managed play-only entry: no setup, extraction or arbitrary runtime arguments. */
+  if(argc!=1){ fprintf(stderr,"MP4 requires managed play-only invocation\n"); return 2; }
+  const char* state=getenv("KORRI_MP4_STATE");
+  const char* data=getenv("KORRI_MP4_DATA");
+  const char* code=getenv("KORRI_MP4_CODE");
+  if(!state || !data || !code || state[0]!='/' || data[0]!='/' || code[0]!='/'){
+    fprintf(stderr,"MP4 requires the managed Korri launcher and private preparation\n"); return 2; }
+  if(snprintf(g_exedir,sizeof g_exedir,"%s/",state)>=(int)sizeof g_exedir ||
+     snprintf(g_datadir,sizeof g_datadir,"%s/",data)>=(int)sizeof g_datadir ||
+     snprintf(g_korri_savedir,sizeof g_korri_savedir,"%s/Metroid Prime 4 Beyond_data/",state)>=(int)sizeof g_korri_savedir) return 2;
+  strcpy(g_exename,"Metroid Prime 4 Beyond");
   char ini[1400];
   snprintf(ini,sizeof ini,"%s%s.ini",g_exedir,g_exename);
   pm_init(&g_setq_lock); g_setq_init=1;
@@ -741,7 +756,7 @@ int swr_main(int argc, char** argv){
       for(int i=0;i<1;i++) if(!getenv(L[i][1]) && atoi(ini_get(L[i][0],L[i][2]))) env_switch(L[i][1],1); }
 #endif
   for(int i=1;i<argc;i++){ if(!strcmp(argv[i],"-v")) g_verbose=2; else if(!strncmp(argv[i],"--",2) && strchr(argv[i],'=')){ char k[256]; const char* opt=argv[i]+2; const char* e=strchr(opt,'='); size_t key_len=(size_t)(e-opt); if(key_len>=sizeof k) continue; memcpy(k,opt,key_len); k[key_len]=0; const char* value=e+1; backend_ini(k,value); if(!strcmp(k,"docked")) g_opt_docked=atoi(value); if(!strcmp(k,"fps_limit")) g_opt_fps=atoi(value); else if(!strcmp(k,"profile")) g_opt_prof=atoi(value); } }
-  snprintf(g_datadir,sizeof g_datadir,"%s%s_data/",g_exedir,g_exename);
+  /* Immutable data and writable state have separate managed roots. */
   snprintf(g_hints_path,sizeof g_hints_path,"%s%s.hints",g_exedir,g_exename);
   pm_init(&g_hint_lock); pm_init(&g_flock);
   plat_install_crash_handler();
