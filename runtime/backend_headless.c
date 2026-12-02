@@ -7,8 +7,6 @@ static int g_maxframes=-1, g_shot_every=0; static char g_shot[1024]; static int 
 static u32* g_last; static int g_lw, g_lh; static PMutex g_hl; static u64 g_start;
 static int g_seconds=0; static u64 g_buttons_at=0, g_buttons=0;
 
-/* [Input] mouse_buttons: the game mouse (free aim, buttons) is the Windows backend's only; nothing to re-parse here */
-void mouse_map_reset(void){}
 void backend_ini(const char* k, const char* v){
   if(!strcmp(k,"frames")) g_maxframes=atoi(v);
   else if(!strcmp(k,"seconds")) g_seconds=atoi(v);
@@ -33,6 +31,9 @@ void video_present_rgba(const u32* px, int w, int h, int stride){
   if(g_shot_every && g_shot[0] && g_frames%g_shot_every==0){ char p[1100]; snprintf(p,sizeof p,"%s_%04d.ppm",g_shot,g_shots++); save_ppm(p); }
   pm_unlock(&g_hl);
 }
+
+/* the main loop between its 60 Hz passes (rt.h) */
+void video_wait_until(u64 deadline){ u64 now=plat_ns(); if(deadline>now) plat_sleep_ns((i64)(deadline-now)); }
 
 void video_poll(void){
   u64 el=(plat_ns()-g_start)/1000000ull;

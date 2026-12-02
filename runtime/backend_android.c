@@ -35,8 +35,6 @@ extern void overlay_draw(int w, int h);
 void android_log(const char* s){ __android_log_write(ANDROID_LOG_INFO,"SwitchRecomp",s); }
 
 /* ---------------- ini */
-/* [Input] mouse_buttons: the game mouse (free aim, buttons) is the Windows backend's only; nothing to re-parse here */
-void mouse_map_reset(void){}
 void backend_ini(const char* k, const char* v){
   if(!strcmp(k,"touch_controls_opacity")) overlay_set_opacity((float)atof(v));
   else if(!strcmp(k,"touch_controls")) g_overlay_visible=atoi(v); }
@@ -145,6 +143,9 @@ static int handle_event(AInputEvent* ev){
   return 0; }
 
 static i32 axis(float v){ if(fabsf(v)<0.12f) return 0; if(v>1) v=1; if(v<-1) v=-1; return (i32)(v*32767); }
+
+/* the main loop between its 60 Hz passes (rt.h) */
+void video_wait_until(u64 deadline){ u64 now=plat_ns(); if(deadline>now) plat_sleep_ns((i64)(deadline-now)); }
 
 void video_poll(void){
   pthread_mutex_lock(&g_mx);

@@ -2,8 +2,8 @@
 #pragma once
 #include <string>
 
-// this fork's GitHub repository (owner/name): the Play screen's updates and its bug report page. Set it to where you
-// publish the fork; until then update checks find nothing (SWR_UPDATE_REPO overrides it at run time)
+// the GitHub repository (owner/name) the Play screen's updates and its bug report page use, on Linux and Windows
+// (SWR_UPDATE_REPO overrides it at run time)
 #ifndef MP4_REPO
 #define MP4_REPO "linuxopt/mp4-recomp"
 #endif
@@ -33,6 +33,7 @@ extern Paths P;
 bool file_exists(const std::string& p);
 bool dir_exists(const std::string& p);
 long long file_size(const std::string& p);
+double disk_free_gb(const std::string& dir);   // free space for this user on dir's drive, -1 if unknown
 bool make_dirs(const std::string& p);
 std::string read_text(const std::string& p);
 bool write_text(const std::string& p, const std::string& s);
@@ -59,13 +60,16 @@ GameCheck check_installed();
 // ---------------------------------------------------------------- setup (compile) child process
 struct SetupJob {
     std::string base, update;                 // folders chosen by the player
+    std::string keys;                         // the player's prod.keys (--prepare --keys); empty: setup looks where emulators keep it
     bool import_from_old = false; std::string old_exe;
     // progress, written by the reader thread
     volatile float pct = 0; volatile bool running = false, done = false, failed = false, cancelled = false;
     std::string stage, message, error; std::vector<std::string> log; double t0 = 0;
     void* proc = nullptr;
+    std::string logname = "setup.log";      // where its output is kept, in the game's folder
 };
 bool setup_start(SetupJob& j);
+bool shaders_start(SetupJob& j);   // Linux: the game program with --extract-shaders (Advanced > Shaders), same progress lines
 void setup_cancel(SetupJob& j);
 void setup_lock(); void setup_unlock();
 std::string recompiler_python();
@@ -119,6 +123,18 @@ bool update_restart();   // starts the game's EXE again; the caller then exits
 bool update_backup_exists();   // Undo has something to put back
 void update_startup();         // Linux: a new AppImage whose recompiler differs asks for the rebuild
 void update_setup_done();      // setup or a rebuild finished: the game code matches this recompiler
+
+// ---------------------------------------------------------------- pinned model downloads (Graphics page; fe_update.cpp, Windows)
+// nvngx_dlss.dll and the AMD frame generation DLLs are not in the release: each is downloaded at a pinned version and
+// kept only if it matches
+#ifdef _WIN32
+enum PinnedStage { PIN_IDLE, PIN_DOWNLOADING, PIN_DONE, PIN_ERROR };
+struct PinnedDownloadState { PinnedStage stage = PIN_IDLE; float pct = 0; std::string error; };
+void dlss_download_async();                 // starts the download on its own thread (does nothing while one runs)
+PinnedDownloadState dlss_download_state();
+void fsr_download_async();                  // AMD frame generation: the same, for its two files
+PinnedDownloadState fsr_download_state();
+#endif
 
 // ---------------------------------------------------------------- controllers (front end only; the game has its own)
 struct PadInfo { int index; std::string name; };
