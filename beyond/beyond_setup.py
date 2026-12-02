@@ -311,7 +311,8 @@ def assemble_romfs(base_romfs, upd_romfs, dst, pct0, pct1):
         log('RomFS: %d files from the update, %d from the base game' % (from_update, len(rows) - from_update))
     total = sum(s for p, s, h in rows) or 1
     os.makedirs(dst, exist_ok=True)
-    link = same_volume(next(iter(src.values())), dst)
+    # Managed preparation must not alias the extracted source or another account.
+    link = False
     log('RomFS: %s %d files (%.2f GB) into %s, checking each against the %s file list'
         % ('hard-linking' if link else 'copying', len(rows), total / 2**30, dst, VERSION))
     done = 0; bad = []; t0 = time.time(); last = 0
@@ -544,6 +545,7 @@ def main():
 def compile_all(files, cc, build, jobs, p0, p1):
     """switchrecomp.compile_all with a progress line per file (same flags and object names, so objects are reused)"""
     import switchrecomp
+    switchrecomp.require_korri_compiler(cc, WIN)
     flags = ['-O2', '-fno-strict-aliasing', '-fwrapv', '-w', '-I', switchrecomp.RT, '-foptimize-sibling-calls', '-fno-semantic-interposition']
     if not WIN:
         flags += ['-fPIC', '-fvisibility=hidden', '-include', LX_COMPAT]
