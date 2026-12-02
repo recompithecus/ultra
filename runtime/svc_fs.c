@@ -280,9 +280,16 @@ typedef struct { char root[1024]; } FsData;
 typedef struct { FILE* f; char path[1100]; u32 mode; } FileData;
 typedef struct { PDir d; int ok; u32 filter; char path[1100]; int done; } DirData;
 
-static void read_path(IpcCtx* c, int idx, char* out, u32 max){
-  u64 a,s; if(!buf_xs(c,idx,&a,&s) || !a){ buf_in(c,idx,&a,&s); }
-  u32 n=0; if(a){ const char* p=(const char*)GP(a); while(n<max-1 && n<0x300 && p[n]){ out[n]=p[n]; n++; } } out[n]=0; }
+/* Refuse truncated or unterminated guest buffers before any host operation. */
+static int read_path(IpcCtx* c, int idx, char* out, u32 max){
+  u64 a=0,s=0; if(!buf_xs(c,idx,&a,&s) || !a){ buf_in(c,idx,&a,&s); }
+  if(a && s){ const char* p=(const char*)GP(a);
+    for(u32 n=0;n<max-1 && n<s && n<0x300;n++){
+      out[n]=p[n]; if(!p[n]) return 1;
+    }
+  }
+  out[0]=0; return 0;
+}
 
 static void host_path(FsData* fs, const char* p, char* out, size_t max){
   while(*p=='/') p++;
@@ -296,10 +303,19 @@ static void mkdirs(const char* path){ char t[1100]; strncpy(t,path,1099); t[1099
 /* Horizon rejects paths that climb out of the mount. So do we: otherwise a game bug like
    DeleteDirectoryRecursively("/../..") would delete files outside the save folder */
 static int path_escapes(const char* p){
-  for(const char* q=p;*q;){ while(*q=='/'||*q=='\\') q++; const char* e=q; while(*e && *e!='/' && *e!='\\') e++;
-    if((e-q==2 && q[0]=='.' && q[1]=='.') || memchr(q,':',(size_t)(e-q))) return 1;
-    q=e; }
-  return 0; }
+  if(*p=='/') p++;  /* One guest mount-root slash, never a host absolute path. */
+  while(*p){
+    const char* end=p;
+    while(*end && *end!='/'){
+      if(*end=='\\' || *end==':' || (unsigned char)*end<32) return 1;
+      end++;
+    }
+    size_t n=(size_t)(end-p);
+    if(!n || (n==1 && p[0]=='.') || (n==2 && p[0]=='.' && p[1]=='.')) return 1;
+    p=*end ? end+1 : end;
+  }
+  return 0;
+}
 
 static void copy_tree(const char* src, const char* dst){
   PDir d; if(plat_dir_open(&d,src)) return; mkdirs(dst);
@@ -346,29 +362,33 @@ static void dir_destroy(SvcObj* o){ DirData* d=o->data; if(d->ok) plat_dir_close
 
 static int fs_disp(SvcObj* o, IpcCtx* c){
   FsData* fs=o->data; char p[0x301], hp[1100], p2[0x301], hp2[1100];
-  if(c->cmd<=15 && c->cmd!=10){ read_path(c,0,p,sizeof p); if(path_escapes(p)) return FS_NOTFOUND; }
-  if(c->cmd==5 || c->cmd==6){ read_path(c,1,p2,sizeof p2); if(path_escapes(p2)) return FS_NOTFOUND; }
+  if(c->cmd<=15 && c->cmd!=10){
+    if(!read_path(c,0,p,sizeof p) || path_escapes(p) || strlen(fs->root)+strlen(p)+2>sizeof hp) return FS_NOTFOUND;
+  }
+  if(c->cmd==5 || c->cmd==6){
+    if(!read_path(c,1,p2,sizeof p2) || path_escapes(p2) || strlen(fs->root)+strlen(p2)+2>sizeof hp2) return FS_NOTFOUND;
+  }
   switch(c->cmd){
-    case 0: { read_path(c,0,p,sizeof p); host_path(fs,p,hp,sizeof hp); u64 sz=in64(c,8);
+    case 0: { host_path(fs,p,hp,sizeof hp); u64 sz=in64(c,8);
       FILE* t=fopen(hp,"rb"); if(t){ fclose(t); return FS_EXISTS; }
       t=fopen(hp,"wb"); if(!t) return FS_NOTFOUND; if(sz){ fseek(t,(long)sz-1,SEEK_SET); fputc(0,t); } fclose(t); return 0; }
-    case 1: read_path(c,0,p,sizeof p); host_path(fs,p,hp,sizeof hp); return remove(hp)? FS_NOTFOUND : 0;
-    case 2: read_path(c,0,p,sizeof p); host_path(fs,p,hp,sizeof hp); if(plat_is_dir(hp)) return FS_EXISTS; return plat_mkdir(hp)? FS_NOTFOUND : 0;
-    case 3: case 4: case 13: { read_path(c,0,p,sizeof p); host_path(fs,p,hp,sizeof hp);
+    case 1: host_path(fs,p,hp,sizeof hp); return remove(hp)? FS_NOTFOUND : 0;
+    case 2: host_path(fs,p,hp,sizeof hp); if(plat_is_dir(hp)) return FS_EXISTS; return plat_mkdir(hp)? FS_NOTFOUND : 0;
+    case 3: case 4: case 13: { host_path(fs,p,hp,sizeof hp);
       /* simple recursive delete */
       extern void rm_rf(const char*, int keep); rm_rf(hp,c->cmd==13); return 0; }
-    case 5: case 6: read_path(c,0,p,sizeof p); read_path(c,1,p2,sizeof p2); host_path(fs,p,hp,sizeof hp); host_path(fs,p2,hp2,sizeof hp2); return rename(hp,hp2)? FS_NOTFOUND : 0;
-    case 7: { read_path(c,0,p,sizeof p); host_path(fs,p,hp,sizeof hp);
+    case 5: case 6: host_path(fs,p,hp,sizeof hp); host_path(fs,p2,hp2,sizeof hp2); return rename(hp,hp2)? FS_NOTFOUND : 0;
+    case 7: { host_path(fs,p,hp,sizeof hp);
       if(plat_is_dir(hp) || !strcmp(p,"/") || !p[0]){ out32(c,0); return 0; }
       FILE* t=fopen(hp,"rb"); if(!t) return FS_NOTFOUND; fclose(t); out32(c,1); return 0; }
-    case 8: { read_path(c,0,p,sizeof p); host_path(fs,p,hp,sizeof hp); u32 mode=in32(c,0);
+    case 8: { host_path(fs,p,hp,sizeof hp); u32 mode=in32(c,0);
       FILE* t=fopen(hp,(mode&2)? "rb+" : "rb"); if(!t) return FS_NOTFOUND;
       { /* diagnostic, opt-in: SWR_TRACE_FS=path logs plat_ns and each file opened through IFileSystem */
         static int checked; static FILE* tr; if(!checked){ const char* e=getenv("SWR_TRACE_FS"); checked=1; if(e && e[0]){ tr=fopen(e,"w"); if(tr) fprintf(tr,"ns,mode,path\n"); } }
         if(tr){ fprintf(tr,"%llu,%u,%s\n",(unsigned long long)plat_ns(),mode,p); fflush(tr); } }
       SvcObj* f=svcobj_new("IFile",file_disp,sizeof(FileData)); FileData* fd=f->data; fd->f=t; fd->mode=mode; strcpy(fd->path,hp); f->destroy=file_destroy;
       out_obj(c,f); return 0; }
-    case 9: { read_path(c,0,p,sizeof p); host_path(fs,p,hp,sizeof hp);
+    case 9: { host_path(fs,p,hp,sizeof hp);
       if(!plat_is_dir(hp)) return FS_NOTFOUND;
       SvcObj* d=svcobj_new("IDirectory",dir_disp,sizeof(DirData)); DirData* dd=d->data; dd->filter=in32(c,0); if(!dd->filter) dd->filter=3; strcpy(dd->path,hp);
       dd->ok=!plat_dir_open(&dd->d,hp); d->destroy=dir_destroy; out_obj(c,d); return 0; }
