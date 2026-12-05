@@ -16,6 +16,7 @@
    <game>_data/cheats/<BUILD ID>.fov, one line: BUILD_ID region+offset [ptr_offset ...] (a pointer chain to the camera's
    field of view, a float). Each update the game's own value is scaled by [Gameplay] fov (percent, 100 = the game's). */
 #include "rt.h"
+extern char g_korri_savedir[1024];
 #include <sys/stat.h>
 #ifdef _WIN32
 #define strncasecmp _strnicmp
@@ -82,8 +83,8 @@ static void ids(void){
   for(u32 i=0;i<g_mod->nmods;i++){ const SwrModInfo* m=&g_mod->mods[i];
     if(!strcmp(m->name,"main")){ g_main_base=m->base; for(int k=0;k<8;k++) snprintf(g_bid+2*k,3,"%02X",m->build_id[k]); }
     if(!g_aslr_base || m->base<g_aslr_base) g_aslr_base=m->base; }
-  snprintf(g_path,sizeof g_path,"%scheats/%s.txt",g_datadir,g_bid);
-  snprintf(g_en_path,sizeof g_en_path,"%scheats/%s.enabled",g_datadir,g_bid); }
+  snprintf(g_path,sizeof g_path,"%scheats/%s.txt",g_korri_savedir,g_bid);
+  snprintf(g_en_path,sizeof g_en_path,"%scheats/%s.enabled",g_korri_savedir,g_bid); }
 
 static int name_enabled(const char* list, const char* name){
   if(!list) return 0; size_t n=strlen(name);
@@ -118,7 +119,7 @@ static void load(void){
   LOG("cheats: %u in %s (%u on)\n",g_nch,g_path,on); }
 
 static void save_enabled(void){
-  char dir[1200]; snprintf(dir,sizeof dir,"%scheats",g_datadir); plat_mkdir(dir);
+  char dir[1200]; snprintf(dir,sizeof dir,"%scheats",g_korri_savedir); plat_mkdir(dir);
   FILE* f=fopen(g_en_path,"w"); if(!f) return;
   for(u32 i=0;i<g_nch;i++) if(g_ch[i].on && !g_ch[i].master) fprintf(f,"%s\n",g_ch[i].name);
   fclose(f); g_mt_en=mtime(g_en_path); }
@@ -213,7 +214,7 @@ static int fov_parse(const char* line, FovHook* h){
 static void fov_load(void){
   g_fov_loaded=1; memset(&g_fov,0,sizeof g_fov);
   const char* files[2]; char a[1200], b[1200];
-  snprintf(a,sizeof a,"%scheats/%s.fov",g_datadir,g_bid); snprintf(b,sizeof b,"%sfov_hooks.txt",g_datadir); files[0]=a; files[1]=b;
+  snprintf(a,sizeof a,"%scheats/%s.fov",g_korri_savedir,g_bid); snprintf(b,sizeof b,"%sfov_hooks.txt",g_datadir); files[0]=a; files[1]=b;
   for(int k=0;k<2 && !g_fov.have;k++){ FILE* f=fopen(files[k],"r"); if(!f) continue; char ln[512];
     while(fgets(ln,sizeof ln,f)) if(ln[0]!='#' && ln[0]!=';' && fov_parse(ln,&g_fov)){ snprintf(g_fov_path,sizeof g_fov_path,"%s",files[k]); break; }
     fclose(f); }
